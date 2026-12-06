@@ -143,11 +143,86 @@ data class SwonalHealthResponse(
 )
 
 @Serializable
+data class SwonalUserSummary(
+    val id: String = "",
+    val name: String = "",
+    val avatarColor: String = "#3B82F6",
+    val weightUnit: String = "LB"
+)
+
+@Serializable
 data class SwonalExerciseSummary(
     val id: String = "",
     val name: String = "",
     val muscleGroup: String = "",
-    val accessory: String = "HANDLES"
+    val accessory: String = "HANDLES",
+    val description: String = ""
+)
+
+@Serializable
+data class SwonalTemplateSummary(
+    val id: String = "",
+    val userId: String = "",
+    val name: String = "",
+    val description: String? = null,
+    val blocksJson: String = "[]"
+)
+
+@Serializable
+data class SwonalHeartRateLive(
+    val bpm: Int = 0,
+    val zone: Int = 1,
+    val zoneName: String = "Warm-Up",
+    val source: String = "ble",
+    val sensorName: String? = null,
+    val userId: String? = null,
+    val updatedAt: String = ""
+)
+
+@Serializable
+data class SwonalHeartRateSummary(
+    val averageBpm: Int = 0,
+    val peakBpm: Int = 0,
+    val sampleCount: Int = 0,
+    val monitoredMs: Long = 0L,
+    val zoneMs: List<Long> = emptyList()
+)
+
+@Serializable
+data class SwonalSetLogSummary(
+    val id: String = "",
+    val sessionId: String = "",
+    val exerciseId: String = "",
+    val setNumber: Int = 1,
+    val mode: String = "standard",
+    val weightLb: Double = 0.0,
+    val repsCompleted: Int = 0,
+    val volumeLb: Double = 0.0,
+    val rpe: Double? = null
+)
+
+@Serializable
+data class SwonalWorkoutSession(
+    val id: String = "",
+    val userId: String = "",
+    val templateId: String? = null,
+    val startedAt: String = "",
+    val completedAt: String? = null,
+    val totalVolume: Double = 0.0,
+    val setLogs: List<SwonalSetLogSummary> = emptyList(),
+    val heartRateSummary: SwonalHeartRateSummary? = null
+)
+
+@Serializable
+data class SwonalPersonalRecord(
+    val id: String = "",
+    val userId: String = "",
+    val exerciseId: String = "",
+    val exerciseName: String? = null,
+    val maxWeightLb: Double = 0.0,
+    val maxReps: Int = 0,
+    val estimated1Rm: Double = 0.0,
+    val achievedAt: String = ""
 )
 
 @Serializable
@@ -163,7 +238,10 @@ data class SwonalSessionState(
 data class SwonalAppState(
     val sessionState: SwonalSessionState = SwonalSessionState(),
     val daemonConnected: Boolean = false,
-    val exercises: List<SwonalExerciseSummary> = emptyList()
+    val users: List<SwonalUserSummary> = emptyList(),
+    val exercises: List<SwonalExerciseSummary> = emptyList(),
+    val templates: List<SwonalTemplateSummary> = emptyList(),
+    val heartRate: SwonalHeartRateLive? = null
 )
 
 @Serializable
@@ -198,12 +276,18 @@ data class SwonalLiveState(
     val appliedResistanceLb: Double = 0.0,
     val repCount: Int = 0,
     val profileMode: String = "standard",
+    val modifierPct: Int = 0,
     val accessory: String = "HANDLES",
     val linkLost: Boolean = false,
+    val activeUserId: String = "",
     val activeSessionId: String? = null,
     val activeExerciseId: String? = null,
     val activeExerciseName: String? = null,
     val restTimerEndsAt: Long? = null,
+    val liveHeartRate: SwonalHeartRateLive? = null,
+    val users: List<SwonalUserSummary> = emptyList(),
+    val exercises: List<SwonalExerciseSummary> = emptyList(),
+    val templates: List<SwonalTemplateSummary> = emptyList(),
     val lastTelemetryWasSnapshot: Boolean = false,
     val lastUpdatedEpochMs: Long = 0L
 )

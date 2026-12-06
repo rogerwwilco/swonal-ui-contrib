@@ -41,7 +41,7 @@ import kotlin.math.min
  * - Intentionally omits `enable_weight`, `toggle_weight`, and `set_weight` so resistance
  *   can never be engaged or mutated from the wrist.
  */
-class SwonalNetworkClient private constructor(
+open class SwonalNetworkClient private constructor(
     private val wsHttpClient: OkHttpClient,
     private val ownsHttpClient: Boolean,
     private val scope: CoroutineScope,
@@ -118,6 +118,99 @@ class SwonalNetworkClient private constructor(
                 }
             }
         }
+
+    /** Fetches recent workout sessions (`GET /api/sessions`). */
+    suspend fun fetchSessions(
+        baseUrl: String,
+        apiToken: String = "",
+        userId: String? = null,
+        limit: Int = 30
+    ): Result<List<SwonalWorkoutSession>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val normalized = normalizeSwonalBaseUrl(baseUrl)
+            require(normalized.isNotEmpty()) { "Swonal URL is invalid or empty" }
+            val query = buildString {
+                append("?limit=").append(limit.coerceIn(1, 100))
+                if (!userId.isNullOrBlank()) append("&userId=").append(userId)
+            }
+            val req = buildRequest("$normalized/api/sessions$query", apiToken).get().build()
+            restHttpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 401 || resp.code == 403) {
+                    throw UnauthorizedException("Authentication required (HTTP ${resp.code})")
+                }
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException("HTTP ${resp.code}: ${resp.message}")
+                }
+                val body = resp.body?.string().orEmpty()
+                SwonalWearJson.decodeFromString(
+                    kotlinx.serialization.builtins.ListSerializer(SwonalWorkoutSession.serializer()),
+                    body
+                )
+            }
+        }
+    }
+
+    /** Fetches personal records (`GET /api/prs/:userId`). */
+    suspend fun fetchPrs(
+        baseUrl: String,
+        apiToken: String = "",
+        userId: String
+    ): Result<List<SwonalPersonalRecord>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val normalized = normalizeSwonalBaseUrl(baseUrl)
+            require(normalized.isNotEmpty()) { "Swonal URL is invalid or empty" }
+            require(userId.isNotBlank()) { "userId is required" }
+            val req = buildRequest("$normalized/api/prs/$userId", apiToken).get().build()
+            restHttpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 401 || resp.code == 403) {
+                    throw UnauthorizedException("Authentication required (HTTP ${resp.code})")
+                }
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException("HTTP ${resp.code}: ${resp.message}")
+                }
+                val body = resp.body?.string().orEmpty()
+                SwonalWearJson.decodeFromString(
+                    kotlinx.serialization.builtins.ListSerializer(SwonalPersonalRecord.serializer()),
+                    body
+                )
+            }
+        }
+    }
+
+    /** Protected hook for Phone Companion subclass to send validated remote WebSocket commands. */
+    protected fun sendWsJson(json: String): Boolean {
+        val socket = synchronized(socketLock) { activeSocket } ?: return false
+        return socket.send(json)
+    }
+
+    /** Protected hook for Phone Companion subclass to POST JSON to Kiosk/Server REST endpoints. */
+    protected suspend fun postJson(
+        baseUrl: String,
+        apiToken: String,
+        path: String,
+        jsonBody: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val normalized = normalizeSwonalBaseUrl(baseUrl)
+            require(normalized.isNotEmpty()) { "Swonal URL is invalid or empty" }
+            val req = buildRequest("$normalized$path", apiToken)
+                .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            restHttpClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (resp.code == 401 || resp.code == 403) {
+                    throw UnauthorizedException("Authentication required (HTTP ${resp.code})")
+                }
+                if (!resp.isSuccessful) {
+                    val serverMsg = runCatching {
+                        SwonalWearJson.parseToJsonElement(body).jsonObject["error"]?.jsonPrimitive?.contentOrNull
+                    }.getOrNull()
+                    throw IllegalStateException(serverMsg ?: "HTTP ${resp.code}: ${resp.message}")
+                }
+                body
+            }
+        }
+    }
 
     /** Streams a single live heart-rate sample to `POST /api/heart-rate`. */
     suspend fun pushHeartRate(
@@ -266,9 +359,17 @@ class SwonalNetworkClient private constructor(
             )
         }
 
-        // Refresh exercise catalog names asynchronously so activeExerciseId resolves cleanly
+        // Refresh exercise catalog, users, templates, and live HR asynchronously
         scope.launch {
             fetchState(config.baseUrl, config.apiToken).onSuccess { state ->
+                _liveState.update { current ->
+                    current.copy(
+                        users = state.users,
+                        exercises = state.exercises,
+                        templates = state.templates,
+                        liveHeartRate = state.heartRate ?: current.liveHeartRate
+                    )
+                }
                 applySessionState(state.sessionState, state.daemonConnected)
             }
         }
@@ -386,6 +487,20 @@ class SwonalNetworkClient private constructor(
                 }.getOrNull() ?: return
                 applySessionState(session, null)
             }
+            "heart_rate" -> {
+                val hrEl = obj["heartRate"]
+                val hr = if (hrEl is JsonObject) {
+                    runCatching { SwonalWearJson.decodeFromJsonElement<SwonalHeartRateLive>(hrEl) }.getOrNull()
+                } else {
+                    null
+                }
+                _liveState.update {
+                    it.copy(
+                        liveHeartRate = hr,
+                        lastUpdatedEpochMs = clockMs()
+                    )
+                }
+            }
             "telemetry" -> {
                 val frame = runCatching {
                     SwonalWearJson.decodeFromJsonElement<SwonalTelemetryFrame>(obj)
@@ -397,6 +512,7 @@ class SwonalNetworkClient private constructor(
                         appliedResistanceLb = frame.appliedResistanceLb,
                         repCount = frame.repCount,
                         profileMode = frame.profileMode,
+                        modifierPct = frame.modifierPct,
                         accessory = frame.accessory,
                         linkLost = frame.linkLost,
                         lastTelemetryWasSnapshot = frame.snapshot,
@@ -412,6 +528,7 @@ class SwonalNetworkClient private constructor(
         _liveState.update { current ->
             current.copy(
                 daemonConnected = daemonConnected ?: current.daemonConnected,
+                activeUserId = session.activeUserId.ifBlank { current.activeUserId },
                 activeSessionId = session.activeSessionId,
                 activeExerciseId = session.activeExerciseId,
                 activeExerciseName = exerciseName ?: current.activeExerciseName
