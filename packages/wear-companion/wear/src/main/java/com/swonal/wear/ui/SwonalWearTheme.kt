@@ -1,6 +1,7 @@
 package com.swonal.wear.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -20,18 +22,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.wear.compose.material.Colors
 import androidx.wear.compose.material.MaterialTheme
 import androidx.wear.compose.material.Text
+import com.swonal.wear.R
 
 object SwonalWearColors {
     val Background = Color(0xFF000000)
@@ -107,31 +109,20 @@ fun SwonalWatchBackdrop(
     }
 }
 
-/** Minimalist ECG pulse emblem for Swonal Watch headers. */
+/** Official Swonal logo mark for Wear OS headers. */
 @Composable
-fun SwonalPulseGlyph(
-    color: Color = SwonalWearColors.CyanAccent,
-    modifier: Modifier = Modifier.size(width = 24.dp, height = 14.dp)
+fun SwonalLogoMark(
+    size: Dp = 18.dp,
+    modifier: Modifier = Modifier
 ) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val midY = h * 0.55f
-        val path = Path().apply {
-            moveTo(0f, midY)
-            lineTo(w * 0.25f, midY)
-            lineTo(w * 0.38f, h * 0.14f)
-            lineTo(w * 0.54f, h * 0.90f)
-            lineTo(w * 0.68f, h * 0.35f)
-            lineTo(w * 0.78f, midY)
-            lineTo(w, midY)
-        }
-        drawPath(
-            path = path,
-            color = color,
-            style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-        )
-    }
+    Image(
+        painter = painterResource(id = R.drawable.swonal_logo),
+        contentDescription = "Swonal",
+        contentScale = ContentScale.Crop,
+        modifier = modifier
+            .size(size)
+            .clip(CircleShape)
+    )
 }
 
 /**

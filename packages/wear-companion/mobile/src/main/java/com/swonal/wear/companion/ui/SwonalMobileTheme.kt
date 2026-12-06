@@ -1,6 +1,7 @@
 package com.swonal.wear.companion.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,13 +26,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.swonal.wear.companion.R
 
 object SwonalMobileColors {
     val Canvas = Color(0xFF070A10)
@@ -147,27 +148,20 @@ fun StatusPill(
     }
 }
 
+/** Official Swonal logo mark for Android Companion headers. */
 @Composable
-fun SwonalMobilePulseGlyph(modifier: Modifier = Modifier.size(width = 24.dp, height = 14.dp)) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val midY = h * 0.55f
-        val path = Path().apply {
-            moveTo(0f, midY)
-            lineTo(w * 0.25f, midY)
-            lineTo(w * 0.38f, h * 0.14f)
-            lineTo(w * 0.54f, h * 0.90f)
-            lineTo(w * 0.68f, h * 0.35f)
-            lineTo(w * 0.78f, midY)
-            lineTo(w, midY)
-        }
-        drawPath(
-            path = path,
-            color = SwonalMobileColors.Cyan,
-            style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-        )
-    }
+fun SwonalMobilePulseGlyph(
+    size: Dp = 26.dp,
+    modifier: Modifier = Modifier
+) {
+    Image(
+        painter = painterResource(id = R.drawable.swonal_logo),
+        contentDescription = "Swonal",
+        contentScale = ContentScale.Crop,
+        modifier = modifier
+            .size(size)
+            .clip(RoundedCornerShape(7.dp))
+    )
 }
 
 /**

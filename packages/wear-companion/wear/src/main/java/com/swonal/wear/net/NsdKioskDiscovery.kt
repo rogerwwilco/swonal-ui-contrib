@@ -3,6 +3,7 @@ package com.swonal.wear.net
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.util.Log
 import com.swonal.wear.shared.WearDataPaths
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,7 +35,9 @@ data class DiscoveredKiosk(
  * `FAILURE_ALREADY_ACTIVE` error when multiple announcements arrive concurrently.
  */
 class NsdKioskDiscovery(context: Context) {
-    private val nsdManager = context.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
+    private val appContext = context.applicationContext
+    private val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
+    private val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
     private val _kiosks = MutableStateFlow<List<DiscoveredKiosk>>(emptyList())
     val kiosks: StateFlow<List<DiscoveredKiosk>> = _kiosks.asStateFlow()
 
@@ -46,6 +49,7 @@ class NsdKioskDiscovery(context: Context) {
     private val resolveQueue = ArrayDeque<NsdServiceInfo>()
     private var resolving = false
     private var discoveryListener: NsdManager.DiscoveryListener? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     fun startDiscovery() {
         val manager = nsdManager ?: return
@@ -95,11 +99,19 @@ class NsdKioskDiscovery(context: Context) {
 
             discoveryListener = listener
             runCatching {
+                multicastLock = wifiManager?.createMulticastLock("swonal_wear_nsd")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+            runCatching {
                 manager.discoverServices(WearDataPaths.NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
             }.onFailure {
                 Log.w(TAG, "Failed to start NSD discovery", it)
                 discoveryListener = null
                 _isScanning.value = false
+                runCatching { multicastLock?.release() }
+                multicastLock = null
             }
         }
     }
@@ -172,6 +184,8 @@ class NsdKioskDiscovery(context: Context) {
             resolving = false
             _isScanning.value = false
             runCatching { manager.stopServiceDiscovery(listener) }
+            runCatching { if (multicastLock?.isHeld == true) multicastLock?.release() }
+            multicastLock = null
         }
     }
 

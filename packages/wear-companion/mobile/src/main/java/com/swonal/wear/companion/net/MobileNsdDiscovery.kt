@@ -3,6 +3,7 @@ package com.swonal.wear.companion.net
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.util.Log
 import com.swonal.wear.shared.WearDataPaths
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,7 +32,9 @@ data class MobileDiscoveredKiosk(
  * using a serialized FIFO resolve queue so Android's NsdManager never fails with FAILURE_ALREADY_ACTIVE.
  */
 class MobileNsdDiscovery(context: Context) {
-    private val nsdManager = context.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
+    private val appContext = context.applicationContext
+    private val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
+    private val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
     private val _kiosks = MutableStateFlow<List<MobileDiscoveredKiosk>>(emptyList())
     val kiosks: StateFlow<List<MobileDiscoveredKiosk>> = _kiosks.asStateFlow()
 
@@ -40,6 +43,7 @@ class MobileNsdDiscovery(context: Context) {
     private val resolveQueue = ArrayDeque<NsdServiceInfo>()
     private var resolving = false
     private var discoveryListener: NsdManager.DiscoveryListener? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     fun startDiscovery() {
         val manager = nsdManager ?: return
@@ -76,9 +80,17 @@ class MobileNsdDiscovery(context: Context) {
 
             discoveryListener = listener
             runCatching {
+                multicastLock = wifiManager?.createMulticastLock("swonal_mobile_nsd")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+            runCatching {
                 manager.discoverServices(WearDataPaths.NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
             }.onFailure {
                 discoveryListener = null
+                runCatching { multicastLock?.release() }
+                multicastLock = null
             }
         }
     }
@@ -145,6 +157,8 @@ class MobileNsdDiscovery(context: Context) {
             resolveQueue.clear()
             resolving = false
             runCatching { manager.stopServiceDiscovery(listener) }
+            runCatching { if (multicastLock?.isHeld == true) multicastLock?.release() }
+            multicastLock = null
         }
     }
 

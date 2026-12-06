@@ -89,10 +89,7 @@ fun HomeScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center
                     ) {
-                        SwonalPulseGlyph(
-                            color = SwonalWearColors.CyanAccent,
-                            modifier = Modifier.size(width = 16.dp, height = 10.dp)
-                        )
+                        SwonalLogoMark(size = 16.dp)
                         Spacer(modifier = Modifier.width(5.dp))
                         Box(
                             modifier = Modifier
