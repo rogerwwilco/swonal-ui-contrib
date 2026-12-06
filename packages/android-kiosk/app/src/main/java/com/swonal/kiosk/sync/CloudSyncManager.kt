@@ -297,6 +297,28 @@ class CloudSyncManager(
         runCatching { ws.send(msg) }
     }
 
+    fun forwardHeartRate(snapshot: com.swonal.kiosk.heartrate.HeartRateLiveSnapshot?) {
+        val ws = syncWs ?: return
+        if (!wsConnected) return
+        val msg = SwonalJson.encodeToString(
+            buildJsonObject {
+                put("type", "heart_rate")
+                if (snapshot != null) {
+                    put(
+                        "heartRate",
+                        SwonalJson.encodeToJsonElement(
+                            com.swonal.kiosk.heartrate.HeartRateLiveSnapshot.serializer(),
+                            snapshot
+                        )
+                    )
+                } else {
+                    put("heartRate", kotlinx.serialization.json.JsonNull)
+                }
+            }
+        )
+        runCatching { ws.send(msg) }
+    }
+
     private suspend fun fetchPullBundle(base: String, sinceMs: Long): com.swonal.kiosk.db.SyncPullResponse {
         val req = buildAuthedRequest("$base/api/sync/pull?since=$sinceMs").get().build()
         val raw = withContext(Dispatchers.IO) {

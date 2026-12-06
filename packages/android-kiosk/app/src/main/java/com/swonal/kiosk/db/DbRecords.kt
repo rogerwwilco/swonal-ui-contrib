@@ -205,7 +205,8 @@ data class StoredSessionSyncRecord(
      * stored one. Present only from an edit-aware peer; null/missing = an older peer, whose row
      * never changes an existing one's deletion mark (a missing field keeps the local value).
      */
-    val revisionMs: Long? = null
+    val revisionMs: Long? = null,
+    val heartRateSummaryJson: String? = null
 )
 
 @Serializable

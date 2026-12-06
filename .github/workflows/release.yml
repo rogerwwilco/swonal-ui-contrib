@@ -157,6 +157,32 @@ jobs:
           name: swonal-kiosk-apk
           path: packages/android-kiosk/app/build/outputs/apk/release/app-release.apk
 
+      - name: Build Wear OS & Mobile Companion APKs
+        env:
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name || github.ref_name }}
+          SWONAL_KEYSTORE_PASSWORD: ${{ secrets.SWONAL_KEYSTORE_PASSWORD }}
+          SWONAL_KEY_ALIAS: ${{ secrets.SWONAL_KEY_ALIAS }}
+          SWONAL_KEY_PASSWORD: ${{ secrets.SWONAL_KEY_PASSWORD }}
+        run: |
+          VER="${RELEASE_TAG#v}"
+          IFS='.' read -r MAJ MIN PAT <<< "${VER%%-*}"
+          VCODE=$(( ${MAJ:-1} * 10000 + ${MIN:-0} * 100 + ${PAT:-0} ))
+          echo "Building Swonal Wear & Mobile Companion versionName=$VER versionCode=$VCODE (tag=$RELEASE_TAG)"
+          cd packages/wear-companion
+          ./gradlew :wear:assembleRelease :mobile:assembleRelease -PswonalVersionName="$VER" -PswonalVersionCode="$VCODE" --no-daemon
+
+      - name: Upload Wear OS APK Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: swonal-wear-apk
+          path: packages/wear-companion/wear/build/outputs/apk/release/wear-release.apk
+
+      - name: Upload Mobile Companion APK Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: swonal-wear-mobile-apk
+          path: packages/wear-companion/mobile/build/outputs/apk/release/mobile-release.apk
+
   build-server:
     name: Build Server App Bundle
     needs: [release-please]
@@ -207,17 +233,31 @@ jobs:
           name: swonal-kiosk-apk
           path: release-artifacts/
 
+      - name: Download Wear OS APK
+        uses: actions/download-artifact@v8
+        with:
+          name: swonal-wear-apk
+          path: release-artifacts/
+
+      - name: Download Mobile Companion APK
+        uses: actions/download-artifact@v8
+        with:
+          name: swonal-wear-mobile-apk
+          path: release-artifacts/
+
       - name: Download Server
         uses: actions/download-artifact@v8
         with:
           name: swonal-server-bundle
           path: release-artifacts/
 
-      - name: Rename APK
+      - name: Rename APKs
         env:
           RELEASE_TAG: ${{ needs.release-please.outputs.tag_name || github.ref_name }}
         run: |
           mv release-artifacts/app-release.apk "release-artifacts/swonal-kiosk-${RELEASE_TAG}.apk"
+          mv release-artifacts/wear-release.apk "release-artifacts/swonal-wear-${RELEASE_TAG}.apk"
+          mv release-artifacts/mobile-release.apk "release-artifacts/swonal-wear-mobile-${RELEASE_TAG}.apk"
 
       - name: Attach Assets to Release Please Release
         if: needs.release-please.outputs.release_created == 'true'
@@ -227,6 +267,8 @@ jobs:
         run: |
           gh release upload "$RELEASE_TAG" \
             "release-artifacts/swonal-kiosk-${RELEASE_TAG}.apk" \
+            "release-artifacts/swonal-wear-${RELEASE_TAG}.apk" \
+            "release-artifacts/swonal-wear-mobile-${RELEASE_TAG}.apk" \
             "release-artifacts/swonal-server-bundle.tar.gz" \
             --clobber
 
@@ -257,6 +299,8 @@ jobs:
           generate_release_notes: true
           files: |
             release-artifacts/swonal-kiosk-${{ github.ref_name }}.apk
+            release-artifacts/swonal-wear-${{ github.ref_name }}.apk
+            release-artifacts/swonal-wear-mobile-${{ github.ref_name }}.apk
             release-artifacts/swonal-server-bundle.tar.gz
 
       - name: Notify Discord (if configured)

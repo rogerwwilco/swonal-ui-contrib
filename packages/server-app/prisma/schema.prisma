@@ -127,20 +127,21 @@ model WorkoutTemplate {
 }
 
 model WorkoutSession {
-  id          String           @id @default(uuid())
-  userId      String
-  user        User             @relation(fields: [userId], references: [id], onDelete: Cascade)
-  templateId  String?
-  template    WorkoutTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull)
-  startedAt   DateTime         @default(now())
-  completedAt DateTime?
-  totalVolume Float            @default(0.0)
-  updatedAt   DateTime         @default(now()) @updatedAt
+  id                   String           @id @default(uuid())
+  userId               String
+  user                 User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  templateId           String?
+  template             WorkoutTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull)
+  startedAt            DateTime         @default(now())
+  completedAt          DateTime?
+  totalVolume          Float            @default(0.0)
+  heartRateSummaryJson String?          // Optional JSON HeartRateSummary (avg/peak BPM, monitoredMs, 5-zone breakdown)
+  updatedAt            DateTime         @default(now()) @updatedAt
   // History edits (PR 14b): when the workout was deleted (null = live), and the pushing kiosk's
   // revision of that mark (its updated_at_ms), compared update-if-newer. Null on rows synced before.
-  deletedAtMs Float?
-  revisionMs  Float?
-  setLogs     SetLog[]
+  deletedAtMs          Float?
+  revisionMs           Float?
+  setLogs              SetLog[]
 
   // Each routine's last completed session ("Recently done", lastCompletedAt in every routine list).
   @@index([templateId, completedAt])

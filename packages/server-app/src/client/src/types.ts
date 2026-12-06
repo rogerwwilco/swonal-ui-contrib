@@ -111,6 +111,30 @@ export interface SetLogEntry {
   };
 }
 
+export interface HeartRateZones {
+  lowerBounds: [number, number, number, number];
+}
+
+export interface HeartRateLive {
+  bpm: number;
+  zone: number;
+  zoneName: string;
+  source: string;
+  sensorName?: string | null;
+  userId?: string | null;
+  updatedAt: string;
+  expiresInMs?: number;
+}
+
+export interface HeartRateSummary {
+  averageBpm: number;
+  peakBpm: number;
+  sampleCount: number;
+  monitoredMs: number;
+  zoneMs: number[];
+  zones?: HeartRateZones | null;
+}
+
 export interface WorkoutSession {
   id: string;
   userId: string;
@@ -120,6 +144,7 @@ export interface WorkoutSession {
   totalVolume: number;
   template?: { name: string } | null;
   setLogs?: SetLogEntry[];
+  heartRateSummary?: HeartRateSummary | null;
 }
 
 export interface CableTelemetry {

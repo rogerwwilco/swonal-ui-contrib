@@ -63,6 +63,13 @@
 -keepclasseswithmembers class com.swonal.kiosk.server.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+-keep,includedescriptorclasses class com.swonal.kiosk.heartrate.**$$serializer { *; }
+-keepclassmembers class com.swonal.kiosk.heartrate.** {
+    *** Companion;
+}
+-keepclasseswithmembers class com.swonal.kiosk.heartrate.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
 
 # Keep Bundled SQLite JNI bindings
 -keep class androidx.sqlite.** { *; }

@@ -1593,6 +1593,23 @@
                     android:textStyle="bold" />
             </LinearLayout>
 
+            <!-- Heart Rate & Wearable Live Pill -->
+            <TextView
+                android:id="@+id/btnHeartRatePill"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:fontFamily="monospace"
+                android:gravity="center"
+                android:minHeight="48dp"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="10dp"
+                android:text="♥ Heart Rate · Tap to Connect Wearable"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
             <!-- Conditional Inline AI Coach Bar -->
             <LinearLayout
                 android:id="@+id/inlineCoachRow"

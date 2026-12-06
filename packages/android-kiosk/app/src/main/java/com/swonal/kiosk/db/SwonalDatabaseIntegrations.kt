@@ -470,14 +470,15 @@ suspend fun SwonalDatabase.collectSyncPushRequest(deviceId: String = "tonal-kios
 
     val sessions = mutableListOf<StoredSessionSyncRecord>()
     c.prepare(
-        "SELECT id, user_id, template_id, started_at, completed_at, total_volume, updated_at_ms, deleted_at_ms FROM workout_sessions WHERE dirty_sync = 1"
+        "SELECT id, user_id, template_id, started_at, completed_at, total_volume, updated_at_ms, deleted_at_ms, heart_rate_summary_json FROM workout_sessions WHERE dirty_sync = 1"
     ).useStmt { s ->
         while (s.step()) {
             sessions += StoredSessionSyncRecord(
                 id = s.getText(0), userId = s.getText(1), templateId = getNullableText(s, 2),
                 startedAt = s.getText(3), completedAt = getNullableText(s, 4),
                 totalVolume = s.getDouble(5), updatedAtMs = s.getLong(6),
-                deletedAtMs = getNullableLong(s, 7), revisionMs = s.getLong(6)
+                deletedAtMs = getNullableLong(s, 7), revisionMs = s.getLong(6),
+                heartRateSummaryJson = getNullableText(s, 8)
             )
         }
     }
@@ -1039,18 +1040,20 @@ suspend fun SwonalDatabase.applyPulledSync(
         val before = if (sess.revisionMs != null) HistoryEditSync.sessionStateUnlocked(c, sess.id) else null
         c.prepare(
             """
-            INSERT INTO workout_sessions(id, user_id, template_id, started_at, completed_at, total_volume, updated_at_ms, dirty_sync, deleted_at_ms)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+            INSERT INTO workout_sessions(id, user_id, template_id, started_at, completed_at, total_volume, updated_at_ms, dirty_sync, deleted_at_ms, heart_rate_summary_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 completed_at = COALESCE(workout_sessions.completed_at, excluded.completed_at),
                 total_volume = MAX(workout_sessions.total_volume, excluded.total_volume),
-                updated_at_ms = MAX(workout_sessions.updated_at_ms, excluded.updated_at_ms)
+                updated_at_ms = MAX(workout_sessions.updated_at_ms, excluded.updated_at_ms),
+                heart_rate_summary_json = COALESCE(workout_sessions.heart_rate_summary_json, excluded.heart_rate_summary_json)
             """.trimIndent()
         ).useStmt { s ->
             s.bindText(1, sess.id); s.bindText(2, sess.userId); bindNullableText(s, 3, sess.templateId)
             s.bindText(4, sess.startedAt); bindNullableText(s, 5, sess.completedAt)
             s.bindDouble(6, sess.totalVolume); s.bindLong(7, HistoryEditSync.storedRevision(sess.revisionMs, sess.updatedAtMs))
             bindNullableLong(s, 8, if (sess.revisionMs != null && !sess.deletedAtMs.isOmittedMark()) sess.deletedAtMs else null)
+            bindNullableText(s, 9, sess.heartRateSummaryJson)
             s.step()
         }
         HistoryEditSync.applyPulledSessionMarkUnlocked(c, sess, before, inProgressIds, historyChanges)
@@ -1227,12 +1230,13 @@ suspend fun SwonalDatabase.exportRestoreBundle(): RestoreBundleDto = withDb { c 
         }
     }
     val sessions = mutableListOf<StoredSessionSyncRecord>()
-    c.prepare("SELECT id, user_id, template_id, started_at, completed_at, total_volume, updated_at_ms, deleted_at_ms FROM workout_sessions WHERE prepared = 0").useStmt { s ->
+    c.prepare("SELECT id, user_id, template_id, started_at, completed_at, total_volume, updated_at_ms, deleted_at_ms, heart_rate_summary_json FROM workout_sessions WHERE prepared = 0").useStmt { s ->
         while (s.step()) {
             sessions += StoredSessionSyncRecord(
                 id = s.getText(0), userId = s.getText(1), templateId = getNullableText(s, 2),
                 startedAt = s.getText(3), completedAt = getNullableText(s, 4), totalVolume = s.getDouble(5), updatedAtMs = s.getLong(6),
-                deletedAtMs = getNullableLong(s, 7), revisionMs = s.getLong(6)
+                deletedAtMs = getNullableLong(s, 7), revisionMs = s.getLong(6),
+                heartRateSummaryJson = getNullableText(s, 8)
             )
         }
     }

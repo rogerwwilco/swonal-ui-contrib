@@ -156,6 +156,7 @@ export async function runStartupSchemaUpgrades(
   }
   try {
     await ensureWorkoutSessionColumns(client, log);
+    await ensureSessionColumns(client, log);
   } catch (err) {
     logError('[schema] adding WorkoutSession columns failed; not starting:', err);
     throw err;
@@ -208,5 +209,35 @@ export async function ensureTemplateColumns(
     );
     log('[schema] added index WorkoutSession_templateId_completedAt_idx');
   }
+  return added;
+}
+
+/** WorkoutSession columns added after the first release (nullable). */
+const SESSION_COLUMNS: ReadonlyArray<readonly [name: string, sqlType: string]> = [
+  ['heartRateSummaryJson', 'TEXT'],
+];
+
+/**
+ * Adds any missing WorkoutSession column from [SESSION_COLUMNS] (nullable, idempotent).
+ * Never drops or changes a column. Returns the columns added.
+ */
+export async function ensureSessionColumns(
+  client: PrismaClient,
+  log: (message: string) => void = console.log
+): Promise<string[]> {
+  const columns = await client.$queryRawUnsafe<Array<{ name: string }>>('PRAGMA table_info("WorkoutSession")');
+  if (columns.length === 0) return [];
+  const present = new Set(columns.map((c) => c.name));
+  const added: string[] = [];
+  for (const [name, sqlType] of SESSION_COLUMNS) {
+    if (present.has(name)) continue;
+    try {
+      await client.$executeRawUnsafe(`ALTER TABLE "WorkoutSession" ADD COLUMN "${name}" ${sqlType}`);
+      added.push(name);
+    } catch (err) {
+      if (!/duplicate column/i.test(String(err))) throw err;
+    }
+  }
+  if (added.length > 0) log(`[schema] added WorkoutSession columns: ${added.join(', ')}`);
   return added;
 }

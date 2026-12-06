@@ -24,6 +24,7 @@ import com.swonal.kiosk.model.Units
 import com.swonal.kiosk.model.WeightLimits
 import com.swonal.kiosk.model.User
 import com.swonal.kiosk.model.WorkoutBlock
+import com.swonal.kiosk.heartrate.HeartRateSummary
 import com.swonal.kiosk.model.WorkoutSession
 import com.swonal.kiosk.model.WorkoutTemplate
 import com.swonal.kiosk.model.ArchivedFilter
@@ -74,7 +75,9 @@ class LocalWorkoutEngine(
      */
     private val daemonSetLifterWeight: ((userId: String, weightLb: Double, profile: String, modifierPct: Int, stillValid: () -> Boolean) -> Unit)? = null,
     /** The clock [queueTemplate] stamps queuedAt from; tests fix it. */
-    private val queuedAtClockMs: () -> Long = { System.currentTimeMillis() }
+    private val queuedAtClockMs: () -> Long = { System.currentTimeMillis() },
+    /** Optional supplier returning (userId, HeartRateSummary) for a completing session. */
+    private val heartRateForSession: (String) -> Pair<String, HeartRateSummary>? = { null }
 ) {
     private val stateLock = Any()
     /**
@@ -953,9 +956,14 @@ class LocalWorkoutEngine(
      * device and pushes it back.
      */
     suspend fun completeSession(sessionId: String, keepLive: Boolean = false, onSaved: () -> Unit = {}): WorkoutSession? {
-        val completed = db.markSessionCompleted(sessionId, keepLive, onCommitted = {
-            synchronized(stateLock) { if (sessionId in heldSessionIds) completedHeldIds += sessionId }
-        }) ?: run {
+        val completed = db.markSessionCompleted(
+            sessionId = sessionId,
+            keepLive = keepLive,
+            heartRate = heartRateForSession(sessionId),
+            onCommitted = {
+                synchronized(stateLock) { if (sessionId in heldSessionIds) completedHeldIds += sessionId }
+            }
+        ) ?: run {
             // Missing or deleted: nothing to finish and no completion event or hook, but a stale
             // reference to it as the active workout is still dropped, and its current set with it.
             // Whether it was active is read in the same locked step as the clear, as below.

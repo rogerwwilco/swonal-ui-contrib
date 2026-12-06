@@ -82,10 +82,17 @@ PY
 )
 
 echo ""
-echo "=== 3/3 Android Kiosk (Unit Tests & Debug Build) ==="
+echo "=== 3/4 Android Kiosk (Unit Tests & Debug Build) ==="
 (
   cd "$ROOT_DIR/packages/android-kiosk"
   ./gradlew :app:testDebugUnitTest :app:assembleDebug --console=plain
+)
+
+echo ""
+echo "=== 4/4 Wear OS & Health Connect Companion (Unit Tests & Debug/Release APKs) ==="
+(
+  cd "$ROOT_DIR/packages/wear-companion"
+  ./gradlew :shared:test :wear:testDebugUnitTest :mobile:testDebugUnitTest :wear:assembleDebug :mobile:assembleDebug :wear:assembleRelease :mobile:assembleRelease --console=plain
 )
 
 echo ""

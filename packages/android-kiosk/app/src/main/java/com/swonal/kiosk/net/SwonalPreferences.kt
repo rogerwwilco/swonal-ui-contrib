@@ -387,6 +387,51 @@ class SwonalPreferences(context: Context) {
         String(cipher.doFinal(ct), Charsets.UTF_8)
     }
 
+    // --- Heart Rate Preferences (per profile + workout checkpoint) ---
+
+    var heartRateDraft: String?
+        get() = prefs.getString(KEY_HEART_RATE_DRAFT, null)
+        set(value) {
+            if (value.isNullOrBlank()) prefs.edit().remove(KEY_HEART_RATE_DRAFT).apply()
+            else prefs.edit().putString(KEY_HEART_RATE_DRAFT, value).apply()
+        }
+
+    fun getHeartRateMaxHr(userId: String): Int =
+        prefs.getInt("$KEY_HR_MAX_PREFIX$userId", 190).coerceIn(110, 230)
+
+    fun setHeartRateMaxHr(userId: String, maxHr: Int) {
+        prefs.edit().putInt("$KEY_HR_MAX_PREFIX$userId", maxHr.coerceIn(110, 230)).apply()
+    }
+
+    fun getHeartRateZonesCsv(userId: String): String? =
+        prefs.getString("$KEY_HR_ZONES_PREFIX$userId", null)
+
+    fun setHeartRateZonesCsv(userId: String, csv: String?) {
+        val key = "$KEY_HR_ZONES_PREFIX$userId"
+        if (csv.isNullOrBlank()) prefs.edit().remove(key).apply()
+        else prefs.edit().putString(key, csv).apply()
+    }
+
+    fun getHeartRateSensor(userId: String): Pair<String, String>? {
+        val addr = prefs.getString("$KEY_HR_SENSOR_ADDR_PREFIX$userId", null)?.takeIf { it.isNotBlank() } ?: return null
+        val name = prefs.getString("$KEY_HR_SENSOR_NAME_PREFIX$userId", null)?.takeIf { it.isNotBlank() } ?: "Heart rate sensor"
+        return addr to name
+    }
+
+    fun setHeartRateSensor(userId: String, address: String, name: String) {
+        prefs.edit()
+            .putString("$KEY_HR_SENSOR_ADDR_PREFIX$userId", address)
+            .putString("$KEY_HR_SENSOR_NAME_PREFIX$userId", name)
+            .apply()
+    }
+
+    fun clearHeartRateSensor(userId: String) {
+        prefs.edit()
+            .remove("$KEY_HR_SENSOR_ADDR_PREFIX$userId")
+            .remove("$KEY_HR_SENSOR_NAME_PREFIX$userId")
+            .apply()
+    }
+
     companion object {
         const val DEFAULT_SERVER_URL = "http://127.0.0.1:3000"
         const val DEFAULT_DAEMON_URL = "http://127.0.0.1:8765"
@@ -422,6 +467,11 @@ class SwonalPreferences(context: Context) {
         private const val KEY_LAST_BOOT_DAEMON_PRESENCE = "last_boot_daemon_presence"
         private const val KEY_BOOT_MOTOR_NOTICE_DISMISSED = "boot_motor_notice_dismissed"
         private const val KEY_SAFETY_DISCLAIMER_VERSION = "safety_disclaimer_accepted_version"
+        private const val KEY_HEART_RATE_DRAFT = "heart_rate_draft_json"
+        private const val KEY_HR_MAX_PREFIX = "hr_max_"
+        private const val KEY_HR_ZONES_PREFIX = "hr_zones_"
+        private const val KEY_HR_SENSOR_ADDR_PREFIX = "hr_sensor_addr_"
+        private const val KEY_HR_SENSOR_NAME_PREFIX = "hr_sensor_name_"
 
         fun normalizeBaseUrl(raw: String, fallback: String = DEFAULT_SERVER_URL): String {
             val trimmed = raw.trim().removeSuffix("/")

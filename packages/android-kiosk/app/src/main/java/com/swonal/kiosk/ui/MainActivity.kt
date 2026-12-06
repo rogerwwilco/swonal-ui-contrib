@@ -868,6 +868,17 @@ class MainActivity : AppCompatActivity() {
         binding.btnModifierMinus.setOnClickListener { repo.stepModifierPct(-5) }
         binding.btnModifierPlus.setOnClickListener { repo.stepModifierPct(5) }
 
+        // Heart Rate & Wearables
+        binding.btnHeartRatePill.setOnClickListener {
+            if (repo.isWeightCurrentlyEngaged()) {
+                Toast.makeText(this, "Turn weight off before opening Heart Rate settings", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            showDialogOnce(com.swonal.kiosk.ui.dialogs.HeartRateDialog.TAG) {
+                com.swonal.kiosk.ui.dialogs.HeartRateDialog.newInstance()
+            }
+        }
+
         // Voice Coach
         binding.btnOpenCoachModal.setOnClickListener {
             showDialogOnce("coach") { CoachPromptDialog() }
@@ -1073,6 +1084,18 @@ class MainActivity : AppCompatActivity() {
                 launch {
                     LastTimeLine.texts(repo.localDb, repo.uiStateFlow, repo.setsLoggedFlow)
                         .collect { text -> LastTimeLine.render(binding.tvLastTime, text) }
+                }
+
+                // 1d. Live Heart Rate & Wearable status pill
+                launch {
+                    repo.liveHeartRateFlow.collect { live ->
+                        renderHeartRatePill(live, app.bleHeartRateMonitor.status.value)
+                    }
+                }
+                launch {
+                    app.bleHeartRateMonitor.status.collect { st ->
+                        renderHeartRatePill(repo.liveHeartRateFlow.value, st)
+                    }
                 }
 
                 // 2. High-Frequency 30Hz VBT & Symmetry Metrics
@@ -2114,6 +2137,7 @@ class MainActivity : AppCompatActivity() {
 
         // Inline Coach (uses emerald successPillDrawable matching web bg-emerald-500/25)
         binding.inlineCoachRow.background = p.elevatedPillDrawable(d, 12f, interactive = false)
+        renderHeartRatePill(app.repository.liveHeartRateFlow.value, app.bleHeartRateMonitor.status.value)
         binding.ivCoachBot.setColorFilter(p.accentInk)
         binding.tvCoachPreview.setTextColor(p.textPrimary)
         binding.btnCoachSuggestedAction.background = p.successPillDrawable(d, 8f)
@@ -2432,6 +2456,49 @@ class MainActivity : AppCompatActivity() {
         open.forEach { it.dismissAllowingStateLoss() }
         // Only when it dismissed one: a dialog that closed itself first already told the lifter.
         showRepPromptClosedNotice(this)
+    }
+
+    private fun renderHeartRatePill(
+        live: com.swonal.kiosk.heartrate.HeartRateLiveSnapshot?,
+        ble: com.swonal.kiosk.heartrate.HeartRateStatus
+    ) {
+        val p = currentPalette ?: return
+        val d = resources.displayMetrics.density
+        val text: String
+        val accentHex: String?
+        if (live != null) {
+            text = "♥ ${live.bpm} BPM  ·  Z${live.zone} ${live.zoneName}"
+            accentHex = com.swonal.kiosk.heartrate.HeartRateZones.zoneColorHex(live.zone)
+        } else {
+            accentHex = null
+            text = when (ble.connection) {
+                com.swonal.kiosk.heartrate.HeartRateConnection.SCANNING -> "♥ Scanning for wearable…"
+                com.swonal.kiosk.heartrate.HeartRateConnection.CONNECTING -> "♥ Connecting to ${ble.sensorName ?: "wearable"}…"
+                com.swonal.kiosk.heartrate.HeartRateConnection.BONDING -> "♥ Confirm pairing on ${ble.sensorName ?: "watch"}…"
+                com.swonal.kiosk.heartrate.HeartRateConnection.STREAMING -> "♥ ${ble.sensorName ?: "Wearable"} · Waiting for BPM"
+                com.swonal.kiosk.heartrate.HeartRateConnection.IDLE -> "♥ Heart Rate · Connect Wearable"
+            }
+        }
+        if (binding.btnHeartRatePill.text?.toString() != text) {
+            binding.btnHeartRatePill.text = text
+        }
+        val tagKey = "${accentHex ?: "idle"}_${p.bgElevated}_${p.textPrimary}"
+        if (binding.btnHeartRatePill.tag != tagKey) {
+            binding.btnHeartRatePill.tag = tagKey
+            if (accentHex != null) {
+                val zoneColor = android.graphics.Color.parseColor(accentHex)
+                val bg = android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = 12f * d
+                    setColor(androidx.core.graphics.ColorUtils.setAlphaComponent(zoneColor, 36))
+                    setStroke((1.5f * d).toInt().coerceAtLeast(1), zoneColor)
+                }
+                binding.btnHeartRatePill.background = bg
+                binding.btnHeartRatePill.setTextColor(p.textPrimary)
+            } else {
+                binding.btnHeartRatePill.background = p.elevatedPillDrawable(d, 12f, interactive = true)
+                binding.btnHeartRatePill.setTextColor(p.textMuted)
+            }
+        }
     }
 
     private fun showDialogOnce(tag: String, factory: () -> androidx.fragment.app.DialogFragment) {

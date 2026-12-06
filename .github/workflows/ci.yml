@@ -23,6 +23,7 @@ jobs:
       server_app: ${{ steps.filter.outputs.server_app }}
       tonal_daemon: ${{ steps.filter.outputs.tonal_daemon }}
       android_kiosk: ${{ steps.filter.outputs.android_kiosk }}
+      wear_companion: ${{ steps.filter.outputs.wear_companion }}
       scripts: ${{ steps.filter.outputs.scripts }}
     steps:
       - name: Checkout Code
@@ -53,6 +54,7 @@ jobs:
             echo "server_app=true" >> "$GITHUB_OUTPUT"
             echo "tonal_daemon=true" >> "$GITHUB_OUTPUT"
             echo "android_kiosk=true" >> "$GITHUB_OUTPUT"
+            echo "wear_companion=true" >> "$GITHUB_OUTPUT"
             echo "scripts=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -83,6 +85,12 @@ jobs:
             echo "android_kiosk=true" >> "$GITHUB_OUTPUT"
           else
             echo "android_kiosk=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if has_match '^(packages/wear-companion/|\.github/workflows/ci\.yml$)'; then
+            echo "wear_companion=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "wear_companion=false" >> "$GITHUB_OUTPUT"
           fi
 
           if has_match '^(scripts/|\.github/workflows/ci\.yml$)'; then
@@ -216,6 +224,30 @@ jobs:
       - name: Run Unit Tests, API 23 Lint & Release R8 Build
         run: ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon --console=plain
 
+  wear-companion:
+    name: Wear OS & Health Connect Companion (Unit Tests & Release R8 APKs)
+    needs: changes
+    if: needs.changes.outputs.wear_companion == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/wear-companion
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Run Unit Tests & Build Wear/Mobile Debug + Release R8 APKs
+        run: ./gradlew :shared:test :wear:testDebugUnitTest :mobile:testDebugUnitTest :wear:assembleDebug :mobile:assembleDebug :wear:assembleRelease :mobile:assembleRelease --no-daemon --console=plain
+
   scripts:
     name: Scripts (Bash Syntax & ShellCheck)
     needs: changes
@@ -232,7 +264,7 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    needs: [changes, server-app, tonal-daemon, android-kiosk, scripts]
+    needs: [changes, server-app, tonal-daemon, android-kiosk, wear-companion, scripts]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -256,5 +288,6 @@ jobs:
           check_result "server-app" "${{ needs.server-app.result }}"
           check_result "tonal-daemon" "${{ needs.tonal-daemon.result }}"
           check_result "android-kiosk" "${{ needs.android-kiosk.result }}"
+          check_result "wear-companion" "${{ needs.wear-companion.result }}"
           check_result "scripts" "${{ needs.scripts.result }}"
           echo "All applicable CI checks passed."

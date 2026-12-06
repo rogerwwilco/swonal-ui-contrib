@@ -25,6 +25,12 @@ import {
 import { aiCoachService } from '../services/aiCoach';
 import { computeOverloadSuggestion, OVERLOAD_RECENT_SET_COUNT } from '../services/overloadSuggestion';
 import {
+  DEFAULT_MAX_HR_BPM,
+  heartRateZonesFromMaxHr,
+  LiveHeartRateStore,
+  parseHeartRateSummaryJson,
+} from '../services/heartRate';
+import {
   getDemoPipEnabled,
   getEffectivePublicBaseUrl,
   getPublicUrlOverride,
@@ -194,8 +200,12 @@ function jsonReferencesExercise(
   return blocksReferenceExercise(blocks, exerciseId, () => jsonMentions(parsed, exerciseId));
 }
 
-export function createApiRouter(bridge: DaemonCommandSender): Router {
+export function createApiRouter(
+  bridge: DaemonCommandSender,
+  liveHeartRateStore?: LiveHeartRateStore
+): Router {
   const router = Router();
+  const liveHeartRate = liveHeartRateStore ?? new LiveHeartRateStore();
 
   router.get('/health', (_req, res) => {
     res.json({
@@ -246,10 +256,52 @@ const PUBLIC_USER_SELECT = {
           blocks: JSON.parse(t.blocksJson),
           scheduleDays: parseScheduleDays(t.scheduleDays),
         })),
+        heartRate: liveHeartRate.getFresh(),
       });
     } catch (err) {
       next(err);
     }
+  });
+
+  // Live Heart Rate Ingest & Query (for wearables / companion bridges)
+  const HeartRateIngestSchema = z.object({
+    bpm: z.number().min(25).max(250),
+    source: z.string().trim().max(32).optional(),
+    sensorName: z.string().trim().max(80).nullable().optional(),
+    userId: z.string().trim().max(120).nullable().optional(),
+    maxHr: z.number().int().min(110).max(230).optional(),
+  });
+
+  router.get('/heart-rate', (_req, res) => {
+    res.json({
+      heartRate: liveHeartRate.getFresh(),
+      zones: liveHeartRate.getFreshZones(),
+    });
+  });
+
+  router.post('/heart-rate', (req, res, next) => {
+    try {
+      const parsed = HeartRateIngestSchema.parse(req.body);
+      const snapshot = liveHeartRate.record(parsed.bpm, {
+        source: parsed.source ?? 'api',
+        sensorName: parsed.sensorName ?? null,
+        userId: parsed.userId ?? sessionCoordinator.getState().activeUserId ?? null,
+        maxHr: parsed.maxHr,
+      });
+      if (!snapshot) {
+        return res.status(400).json({ error: 'Invalid bpm (must be 25..250)' });
+      }
+      bridge.broadcastToClients({ type: 'heart_rate', heartRate: snapshot });
+      res.json({ ok: true, heartRate: snapshot });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.delete('/heart-rate', (_req, res) => {
+    liveHeartRate.clear();
+    bridge.broadcastToClients({ type: 'heart_rate', heartRate: null });
+    res.json({ ok: true });
   });
 
   // Users
@@ -855,7 +907,12 @@ const PUBLIC_USER_SELECT = {
           },
         },
       });
-      res.json(sessions);
+      res.json(
+        sessions.map((s) => ({
+          ...s,
+          heartRateSummary: parseHeartRateSummaryJson(s.heartRateSummaryJson),
+        }))
+      );
     } catch (err) {
       next(err);
     }
