@@ -1,7 +1,9 @@
 package com.swonal.kiosk.sync
 
 import com.swonal.kiosk.db.RestoreBundleDto
+import com.swonal.kiosk.db.RejectedTemplate
 import com.swonal.kiosk.db.SwonalDatabase
+import com.swonal.kiosk.db.SyncPushResponse
 import com.swonal.kiosk.db.applyPulledSync
 import com.swonal.kiosk.db.collectSyncPushRequest
 import com.swonal.kiosk.db.countDirtySyncRows
@@ -84,6 +86,8 @@ class CloudSyncManager(
     @Volatile
     private var lastSyncedAtMs: Long? = null
     @Volatile
+    private var lastSyncError: String? = null
+    @Volatile
     private var periodicJob: Job? = null
     @Volatile
     private var wsLoopJob: Job? = null
@@ -161,7 +165,7 @@ class CloudSyncManager(
             return Result.failure(IllegalStateException("Sync mode is Standalone"))
         }
         val base = serverBaseUrl()
-        val res = runCatching {
+        val res = runCatching<Unit> {
             if (checkedHealthBaseUrl != base) {
                 checkRemoteHealthProtocol(base)
             }
@@ -180,35 +184,80 @@ class CloudSyncManager(
 
             // 1. Push dirty local rows idempotently. The first push a server answers as edit-aware
             // (PR 14b) marks the history edits and deletions an older server dropped, and pushes them.
-            val pushResp = pushDirtyRows(base)
-            if (db.noteServerHistoryEditSync(pushResp.historyEditSync) > 0) pushDirtyRows(base)
+            val acknowledgements = RoutineAcknowledgements()
+            val pushResp = pushDirtyRows(base, acknowledgements)
+            if (db.noteServerHistoryEditSync(pushResp.historyEditSync) > 0) pushDirtyRows(base, acknowledgements)
 
-            // 2. Delta pull from server cursor
+            // 2. Pull from the saved cursor. A routine no-op acknowledgement resets it to zero
+            // before clearing dirty rows, so reconciliation survives a failed pull or a restart.
             val cursor = db.getSetting(LocalWorkoutEngine.SETTING_SYNC_CURSOR_MS)?.toLongOrNull() ?: 0L
             val pull = fetchPullBundle(base, sinceMs = cursor)
-            db.applyPulledSync(pull, inProgress = ::inProgressSessionIds)
+            db.applyPulledSync(pull, preserveDirtyTemplates = true, inProgress = ::inProgressSessionIds)
             db.setSetting(LocalWorkoutEngine.SETTING_SYNC_CURSOR_MS, pull.serverTimeMs.toString())
 
             if (pull.pendingQueuedWorkout != null) {
                 deliverAndAckQueuedWorkout(base, pull.pendingQueuedWorkout)
             }
             onDataPulled()
+            acknowledgements.pendingMessage()?.let { throw RoutinesPendingException(it) }
         }
 
         val pending = runCatching { db.countDirtySyncRows() }.getOrDefault(0)
         res.onSuccess {
             val now = System.currentTimeMillis()
             lastSyncedAtMs = now
+            lastSyncError = null
             onStatusUpdate(true, pending, now, null)
         }.onFailure { err ->
-            onStatusUpdate(false, pending, lastSyncedAtMs, err.message ?: "Sync unreachable")
+            lastSyncError = err.message ?: "Sync unreachable"
+            // Routine validation failed, but the server was reached and other data was synced.
+            onStatusUpdate(err is RoutinesPendingException, pending, lastSyncedAtMs, lastSyncError)
         }
         return res
     }
 
-    /** Pushes every dirty row and marks the pushed ones clean. */
-    private suspend fun pushDirtyRows(base: String): com.swonal.kiosk.db.SyncPushResponse {
-        val pushBundle = db.collectSyncPushRequest("tonal-kiosk")
+    /** Keeps the per-routine acknowledgement across a history-capability retry in this pass. */
+    private class RoutineAcknowledgements {
+        val rejected = linkedMapOf<String, RejectedTemplate>()
+        val uncertain = linkedMapOf<String, String>()
+        val pendingIds: Set<String> get() = rejected.keys + uncertain.keys
+
+        fun pendingMessage(): String? {
+            val messages = mutableListOf<String>()
+            if (rejected.isNotEmpty()) {
+                val noun = if (rejected.size == 1) "routine" else "routines"
+                val details = rejected.values.take(3).joinToString("; ") { routine ->
+                    val name = routine.name?.takeIf { it.isNotBlank() } ?: routine.id
+                    val reason = if (routine.unknownExerciseIds.isEmpty()) "not accepted" else
+                        "unknown exercise IDs: ${routine.unknownExerciseIds.joinToString(", ")}"
+                    "\"$name\" ($reason)"
+                }
+                val more = if (rejected.size > 3) "; and ${rejected.size - 3} more" else ""
+                val repair = if (rejected.values.any { it.unknownExerciseIds.isNotEmpty() })
+                    "Edit the listed $noun to replace or remove the unknown exercises" else
+                    "Review and edit the listed $noun"
+                messages += "Home Server rejected ${rejected.size} $noun: $details$more. " +
+                    "Kept locally. $repair, then Sync Now."
+            }
+            if (uncertain.isNotEmpty()) {
+                val noun = if (uncertain.size == 1) "routine" else "routines"
+                val names = uncertain.values.take(3).joinToString(", ") { "\"$it\"" }
+                val more = if (uncertain.size > 3) ", and ${uncertain.size - 3} more" else ""
+                messages += "Home Server did not acknowledge ${uncertain.size} $noun individually: $names$more. " +
+                    "Kept locally for retry. Update Home Server, then Sync Now."
+            }
+            return messages.takeIf { it.isNotEmpty() }?.joinToString(" ")
+        }
+    }
+
+    private class RoutinesPendingException(message: String) : IOException(message)
+
+    /** Pushes dirty rows, acknowledging only the accepted revisions from the sent bundle. */
+    private suspend fun pushDirtyRows(base: String, acknowledgements: RoutineAcknowledgements): SyncPushResponse {
+        val dirty = db.collectSyncPushRequest("tonal-kiosk")
+        // A capability retry is for history edits, not a second attempt at an unchanged rejection.
+        val blocked = acknowledgements.pendingIds
+        val pushBundle = dirty.copy(templates = dirty.templates.filterNot { it.id in blocked })
         val pushReq = buildAuthedRequest("$base/api/sync/push")
             .post(SwonalJson.encodeToString(pushBundle).toRequestBody(jsonMediaType))
             .build()
@@ -219,12 +268,45 @@ class CloudSyncManager(
                 body
             }
         }
-        val pushResp = SwonalJson.decodeFromString(
-            com.swonal.kiosk.db.SyncPushResponse.serializer(),
+        val pushResp: SyncPushResponse = SwonalJson.decodeFromString(
+            SyncPushResponse.serializer(),
             pushRespText
         )
         checkRemoteProtocolVersion(pushResp.syncProtocolVersion)
-        db.markPushedClean(pushBundle, pushResp.exerciseIdRemap)
+        if (!pushResp.ok) throw IOException("Home Server declined sync push")
+
+        // The explicit list is authoritative. acceptedCounts counts writes, so a server keeping
+        // its newer routine may report zero writes without rejecting this version.
+        val acceptedTemplateCount: Int? = pushResp.acceptedCounts.get("templates")
+        val rejections = pushResp.rejectedTemplates
+        if (rejections != null) {
+            val sent = pushBundle.templates.associateBy { it.id }
+            for (rejected in rejections) {
+                val template = sent[rejected.id] ?: continue
+                acknowledgements.rejected[rejected.id] = rejected.copy(
+                    name = rejected.name?.takeIf { it.isNotBlank() } ?: template.name
+                )
+            }
+        } else if (pushBundle.templates.isNotEmpty() && acceptedTemplateCount != pushBundle.templates.size) {
+            // An old peer's partial/absent count cannot identify which routines were accepted.
+            // Keep all of these pending; never turn an ambiguous response into silent data loss.
+            for (template in pushBundle.templates) acknowledgements.uncertain[template.id] = template.name
+        }
+        val pending = acknowledgements.pendingIds
+        val acceptedTemplates = pushBundle.templates.filterNot { it.id in pending }
+        if (rejections != null && acceptedTemplates.isNotEmpty() &&
+            acceptedTemplateCount != acceptedTemplates.size
+        ) {
+            // A zero/partial or omitted write count cannot rule out an accepted LWW no-op.
+            // The server's newer routine may be behind our cursor, skipped while we were dirty.
+            // Save replay intent BEFORE clearing the sent revisions: if the full pull fails or
+            // this process stops, the next pass must still fetch that previously skipped copy.
+            db.setSetting(LocalWorkoutEngine.SETTING_SYNC_CURSOR_MS, "0")
+        }
+        db.markPushedClean(
+            pushBundle.copy(templates = acceptedTemplates),
+            pushResp.exerciseIdRemap
+        )
         return pushResp
     }
 
@@ -271,9 +353,11 @@ class CloudSyncManager(
         res.onSuccess {
             val now = System.currentTimeMillis()
             lastSyncedAtMs = now
+            lastSyncError = null
             onStatusUpdate(true, pending, now, null)
         }.onFailure { err ->
-            onStatusUpdate(false, pending, lastSyncedAtMs, err.message ?: "Restore failed")
+            lastSyncError = err.message ?: "Restore failed"
+            onStatusUpdate(false, pending, lastSyncedAtMs, lastSyncError)
         }
         return res
     }
@@ -416,7 +500,7 @@ class CloudSyncManager(
                 wsConnected = true
                 scope.launch(Dispatchers.IO) {
                     val dirty = runCatching { db.countDirtySyncRows() }.getOrDefault(0)
-                    onStatusUpdate(true, dirty, lastSyncedAtMs, null)
+                    onStatusUpdate(true, dirty, lastSyncedAtMs, lastSyncError)
                 }
             }
 

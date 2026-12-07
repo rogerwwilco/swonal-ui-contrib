@@ -543,10 +543,11 @@ suspend fun SwonalDatabase.markPushedClean(
             remapExerciseIdUnlocked(c, oldId, newId)
         }
     }
-    fun clearDirty(table: String, ids: List<String>, updatedMsById: Map<String, Long>) {
+    fun clearDirty(table: String, ids: List<String>, updatedMsById: Map<String, Long>, exactRevision: Boolean = false) {
+        val comparison = if (exactRevision) "=" else "<="
         for (id in ids) {
             val ts = updatedMsById[id] ?: Long.MAX_VALUE
-            c.prepare("UPDATE $table SET dirty_sync = 0 WHERE id = ? AND updated_at_ms <= ?").useStmt { s ->
+            c.prepare("UPDATE $table SET dirty_sync = 0 WHERE id = ? AND updated_at_ms $comparison ?").useStmt { s ->
                 s.bindText(1, id)
                 s.bindLong(2, ts)
                 s.step()
@@ -555,7 +556,9 @@ suspend fun SwonalDatabase.markPushedClean(
     }
     clearDirty("users", pushed.users.map { it.id }, pushed.users.associate { it.id to it.updatedAtMs })
     clearDirty("exercises", pushed.exercises.map { exerciseIdRemap[it.id] ?: it.id }, pushed.exercises.associate { (exerciseIdRemap[it.id] ?: it.id) to it.updatedAtMs })
-    clearDirty("workout_templates", pushed.templates.map { it.id }, pushed.templates.associate { it.id to it.updatedAtMs })
+    // Routine edits advance their revision even within one clock tick or after a clock rollback.
+    // Acknowledging the sent revision must never clear a concurrent edit, archive, or deletion.
+    clearDirty("workout_templates", pushed.templates.map { it.id }, pushed.templates.associate { it.id to it.updatedAtMs }, exactRevision = true)
     clearDirty("workout_sessions", pushed.sessions.map { it.id }, pushed.sessions.associate { it.id to it.updatedAtMs })
     clearDirty("set_logs", pushed.setLogs.map { it.id }, pushed.setLogs.associate { it.id to it.updatedAtMs })
     clearDirty("personal_records", pushed.personalRecords.map { it.id }, pushed.personalRecords.associate { it.id to it.updatedAtMs })
@@ -804,6 +807,8 @@ suspend fun SwonalDatabase.applyPulledSync(
     pull: SyncPullResponse,
     preferRemoteOnInitialImport: Boolean = false,
     rebuildWholePrLog: Boolean = false,
+    /** A normal sync pull cannot replace a routine still waiting for push acknowledgement. */
+    preserveDirtyTemplates: Boolean = false,
     /**
      * The workouts in progress (read inside the transaction): the active one and any being finished.
      * A pull never edits or deletes them.
@@ -814,7 +819,9 @@ suspend fun SwonalDatabase.applyPulledSync(
     val historyChanges = PulledHistoryChanges()
     val exWins = if (preferRemoteOnInitialImport) "(exercises.dirty_sync = 0 OR excluded.updated_at_ms >= exercises.updated_at_ms)" else "excluded.updated_at_ms >= exercises.updated_at_ms"
     val userWins = if (preferRemoteOnInitialImport) "(users.dirty_sync = 0 OR excluded.updated_at_ms >= users.updated_at_ms)" else "excluded.updated_at_ms >= users.updated_at_ms"
-    val tplWins = if (preferRemoteOnInitialImport) "(workout_templates.dirty_sync = 0 OR excluded.updated_at_ms >= workout_templates.updated_at_ms)" else "excluded.updated_at_ms >= workout_templates.updated_at_ms"
+    val templateVersionWins = if (preferRemoteOnInitialImport) "(workout_templates.dirty_sync = 0 OR excluded.updated_at_ms >= workout_templates.updated_at_ms)" else "excluded.updated_at_ms >= workout_templates.updated_at_ms"
+    // Check dirty state inside this transaction: a UI edit can happen after the push returned.
+    val tplWins = if (preserveDirtyTemplates) "(workout_templates.dirty_sync = 0 AND ($templateVersionWins))" else templateVersionWins
 
     // On initial server import, clear untouched demo PRs and templates (dirty_sync = 0) so placeholder
     // seed data never inflates real PRs or leaves ghost demo templates alongside real server data.

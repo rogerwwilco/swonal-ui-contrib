@@ -328,7 +328,17 @@ data class SyncPushResponse(
     val exerciseIdRemap: Map<String, String> = emptyMap(),
     val acceptedCounts: Map<String, Int> = emptyMap(),
     /** The server stores history edits and deletion marks (PR 14b); an older server omits it. */
-    val historyEditSync: Boolean = false
+    val historyEditSync: Boolean = false,
+    /** Null = legacy response without per-routine acknowledgement; empty = none rejected. */
+    val rejectedTemplates: List<RejectedTemplate>? = null
+)
+
+@Serializable
+data class RejectedTemplate(
+    val id: String,
+    val name: String? = null,
+    /** Exercise IDs this Home Server could not resolve in the routine. */
+    val unknownExerciseIds: List<String> = emptyList()
 )
 
 @Serializable

@@ -1372,10 +1372,11 @@ class SwonalDatabase(
             scheduleDays = nextDays,
             updatedAt = nowIso
         )
+        // Distinct sync revision even for an edit within one millisecond or after clock rollback.
         c.prepare(
             """
             UPDATE workout_templates SET
-                name = ?, description = ?, blocks_json = ?, schedule_days_json = ?, updated_at = ?, updated_at_ms = ?, dirty_sync = 1
+                name = ?, description = ?, blocks_json = ?, schedule_days_json = ?, updated_at = ?, updated_at_ms = MAX(updated_at_ms + 1, ?), dirty_sync = 1
             WHERE id = ?
             """.trimIndent()
         ).useStmt { s ->
@@ -1480,7 +1481,7 @@ class SwonalDatabase(
         val nowMs = System.currentTimeMillis()
         val nowIso = IsoTime.formatUtc(nowMs)
         c.prepare(
-            "UPDATE workout_templates SET archived_at_ms = ?, updated_at = ?, updated_at_ms = ?, dirty_sync = 1 WHERE id = ?"
+            "UPDATE workout_templates SET archived_at_ms = ?, updated_at = ?, updated_at_ms = MAX(updated_at_ms + 1, ?), dirty_sync = 1 WHERE id = ?"
         ).useStmt { s ->
             if (archived) s.bindLong(1, nowMs) else s.bindNull(1)
             s.bindText(2, nowIso)
@@ -1493,7 +1494,7 @@ class SwonalDatabase(
 
     suspend fun deleteTemplate(templateId: String): Boolean = withTx { c ->
         val nowMs = System.currentTimeMillis()
-        c.prepare("UPDATE workout_templates SET deleted_at_ms = ?, updated_at_ms = ?, dirty_sync = 1 WHERE id = ? AND deleted_at_ms IS NULL")
+        c.prepare("UPDATE workout_templates SET deleted_at_ms = ?, updated_at_ms = MAX(updated_at_ms + 1, ?), dirty_sync = 1 WHERE id = ? AND deleted_at_ms IS NULL")
             .useStmt { s ->
                 s.bindLong(1, nowMs)
                 s.bindLong(2, nowMs)

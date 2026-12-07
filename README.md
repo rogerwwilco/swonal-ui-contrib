@@ -226,6 +226,10 @@ npm start
 
 Verify that the dashboard opens cleanly at `http://<SERVER_IP>:3000`, then enter `http://<SERVER_IP>:3000` under **Settings → Application Settings → Admin & System → Cloud & Home Server Sync** on your Tonal. Once paired, `server-app` automatically syncs sessions, PRs, routines, and MCP queued workouts (`/api/sync/*` and `/ws/sync`), while Tonal seamlessly continues offline if your server reboots.
 
+If Home Server rejects a routine because it references unknown exercises, the routine stays local and pending while accepted changes continue syncing. The sync status names the routine and missing exercise IDs. Edit the routine to replace or remove those exercises, then choose **Sync Now**; an accepted retry clears the warning. A normal sync pull cannot overwrite a pending routine, including one edited while its previous revision was being sent. If the server keeps a newer routine instead of writing the sent version, sync fetches that copy even when an earlier pull skipped it while a local edit was pending.
+
+With an older server that omits per-routine acknowledgements, all routines in a partially or ambiguously accepted batch stay pending; update Home Server and retry. An explicit empty rejection list, or a legacy count accepting the entire batch, acknowledges the sent routines.
+
 ---
 
 ### Step 3: Everyday Use
