@@ -1,7 +1,9 @@
 import { z } from 'zod';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '../db';
 import { effectiveSides } from '../utils/exerciseFields';
 import { estimateOneRepMaxLb, formatWeight, WeightUnit } from '../utils/units';
+import { LIVE_SESSION, LIVE_SET } from './historyEdits';
 import {
   computeOverloadSuggestion,
   OVERLOAD_RECENT_SET_COUNT,
@@ -14,19 +16,16 @@ import {
  *
  * Nothing here asks the lifter. Effort is inferred from logged reps and weights against the routine's
  * plan. Where the plan comes from, in order of trust:
- *  1. The set's own plan fields (SetLog.targetReps / targetWeightLb / stepIndex). They don't exist on
- *     main yet (feat/setlog-plan-fields adds them); they are read by name when present, so that branch
- *     slots in without changes here.
+ *  1. The set's own plan fields (SetLog.targetReps / targetWeightLb / stepIndex).
  *  2. The session's routine (WorkoutSession.templateId), flattened like the kiosk and web do
  *     (supersets and circuits interleave by round) and matched to the sets by exercise and set number.
  *     The routine may have been edited or deleted since; the output says so.
  *  3. Nothing (Free Lift): no targets, only what was lifted.
  *
- * Extension points, both null/absent today:
- *  - SetLog.userId (the lifter on each set, a proposed upstream change): when present, sets logged by
- *    a partner in this lifter's session are left out.
- *  - estimateRepsInReserve(): a per-set reps-in-reserve estimate (e.g. from rep speed, if the V1
- *    measures it). When it returns a number, the set gets `rir` and the last-set signal uses it.
+ * Only live sets in live sessions count. SetLog.userId identifies the lifter, with the session owner
+ * as the fallback for legacy null values; a partner's sets can belong to another owner's session.
+ * estimateRepsInReserve() is an extension point for a per-set estimate (e.g. from rep speed, if the
+ * V1 measures it). When it returns a number, the set gets `rir` and the last-set signal uses it.
  */
 
 export const WORKOUT_HISTORY_DEFAULT_LIMIT = 5;
@@ -88,7 +87,9 @@ export const WORKOUT_HISTORY_TOOL_DESCRIPTION =
   'the routine), new personal records set in that workout (old vs new), the app\'s simple next-weight ' +
   'rule per exercise, extra reps on the last set (the lifter does extra reps when a weight is too easy), ' +
   'and a plain-English effortSummary. Effort is inferred from the data; the lifter does not rate it. ' +
-  'Only workouts with at least one logged set are listed. Weights are in `unit` (the lifter\'s by default).';
+  'Only non-deleted workouts with at least one non-deleted set by this lifter are listed, including ' +
+  'work-ins in another lifter\'s workout. Sets, comparisons, and volume are scoped to this lifter; ' +
+  'legacy sets without a lifter belong to the workout owner. Weights are in `unit` (the lifter\'s by default).';
 
 const NOTES = {
   effort:
@@ -98,9 +99,10 @@ const NOTES = {
     'A routine set logs the counted reps, including reps past the target. Extra reps on the last set of an ' +
     'exercise are the lifter\'s "this was too easy" signal; short reps mean it was too hard (or the set was cut).',
   records:
-    'A new record = a set (1+ reps) that beat every earlier set of that exercise by estimated 1RM ' +
+    'A new record = a live set (1+ reps) that beat this lifter\'s earlier live sets of that exercise by estimated 1RM ' +
     '(Epley: weight x (1 + reps/30)) and/or by weight; ties don\'t count. "before" includes a stored record ' +
-    'older than the workout (e.g. seeded). firstTime = first logged sets of that exercise, not compared with anything.',
+    'only when it predates the lifter\'s first counted set, including deleted rows (e.g. a seeded record). ' +
+    'firstTime = first live logged sets of that exercise, not compared with anything.',
   nextWeight: `appRule is the app's simple rule (same as the kiosk "+5 lb ready" hint and GET /api/overload), as of right after that workout: ${OVERLOAD_RULE_TEXT} It is a hint, not a coaching verdict. current=false means the exercise was done again later, so the hint has moved on.`,
   targets:
     'targetReps/targetWeight come from the routine. planSource says how sure that is: set (stored with the set), ' +
@@ -286,12 +288,6 @@ function optionalNumber(row: object, key: string): number | null {
   return num((row as Record<string, unknown>)[key]);
 }
 
-/** False for a set that SetLog.userId (when that column exists) gives to another lifter. */
-function isLifters(row: object, userId: string): boolean {
-  const owner = (row as Record<string, unknown>).userId;
-  return typeof owner !== 'string' || owner === userId;
-}
-
 const byTime = (a: SetRow, b: SetRow) =>
   a.timestamp.getTime() - b.timestamp.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
@@ -365,28 +361,34 @@ export async function getWorkoutHistory(params: {
   const since = params.sinceDate !== undefined ? parseSinceDate(params.sinceDate) : null;
   if (params.sinceDate !== undefined && !since) throw new Error(`Invalid sinceDate "${params.sinceDate}": ${SINCE_DATE_FORMS}`);
 
-  const sessions = await prisma.workoutSession.findMany({
+  const lifterSets = {
+    OR: [{ userId: user.id }, { userId: null, session: { userId: user.id } }],
+  } satisfies Prisma.SetLogWhereInput;
+  const liveLifterSets = { ...lifterSets, ...LIVE_SET };
+  const sessions = (await prisma.workoutSession.findMany({
     where: {
-      userId: user.id,
-      setLogs: { some: {} },
+      ...LIVE_SESSION,
+      // Filter before `take`: a deleted or partner-only workout must not consume the limit.
+      setLogs: { some: liveLifterSets },
       ...(since ? { startedAt: { gte: since } } : {}),
     },
     orderBy: { startedAt: 'desc' },
     take: limit,
     include: {
       template: true,
-      setLogs: { include: { exercise: { select: { name: true, sides: true, unilateral: true } } } },
+      setLogs: {
+        where: liveLifterSets,
+        include: { exercise: { select: { name: true, sides: true, unilateral: true } } },
+      },
     },
-  });
+  })).filter((session) => session.setLogs.length > 0);
 
   const exerciseIds = Array.from(new Set(sessions.flatMap((s) => s.setLogs.map((l) => l.exerciseId))));
   // Every earlier set of these exercises: records need "best before", the next-weight rule the latest sets.
   const history = exerciseIds.length
-    ? (
-        await prisma.setLog.findMany({
-          where: { exerciseId: { in: exerciseIds }, session: { userId: user.id } },
-        })
-      ).filter((r) => isLifters(r, user.id))
+    ? await prisma.setLog.findMany({
+        where: { exerciseId: { in: exerciseIds }, ...liveLifterSets },
+      })
     : [];
   const historyByExercise = new Map<string, SetRow[]>();
   for (const row of history.sort(byTime)) {
@@ -394,19 +396,33 @@ export async function getWorkoutHistory(params: {
     list.push(row);
     historyByExercise.set(row.exerciseId, list);
   }
+  // PersonalRecord is max-only and may still describe an edited/deleted set. Only an older seeded
+  // record is independent of logged history. Include tombstones when finding that first counted set
+  // so deleting its source cannot make a stale record look like a seed again.
+  const firstCountedSets = exerciseIds.length
+    ? await prisma.setLog.groupBy({
+        by: ['exerciseId'],
+        where: { exerciseId: { in: exerciseIds }, ...lifterSets, repsCompleted: { gte: 1 } },
+        _min: { timestamp: true },
+      })
+    : [];
+  const firstCountedByExercise = new Map(firstCountedSets.map((s) => [s.exerciseId, s._min.timestamp]));
   const storedRecords = new Map(
     (
       await prisma.personalRecord.findMany({
         where: { userId: user.id, exerciseId: { in: exerciseIds } },
       })
-    ).map((pr) => [pr.exerciseId, pr])
+    ).filter((pr) => {
+      const first = firstCountedByExercise.get(pr.exerciseId);
+      return !first || pr.updatedAt.getTime() < first.getTime();
+    }).map((pr) => [pr.exerciseId, pr])
   );
 
   const w = (lb: number) => formatWeight(lb, unit);
   const e = (lb: number) => formatWeight(lb, unit, true);
 
   const out = sessions.map((session) => {
-    const sets = session.setLogs.filter((l) => isLifters(l, user.id)).sort(byTime);
+    const sets = session.setLogs.sort(byTime);
     const setIds = new Set(sets.map((s) => s.id));
     const nameOf = new Map(session.setLogs.map((l) => [l.exerciseId, l.exercise.name]));
     const sidesOf = new Map(session.setLogs.map((l) => [l.exerciseId, effectiveSides(l.exercise)]));
@@ -673,7 +689,7 @@ export async function getWorkoutHistory(params: {
       finishedAt: session.completedAt?.toISOString() ?? null,
       durationMin,
       durationBasis: session.completedAt ? 'start to finish' : 'start to last set (not marked finished)',
-      totalVolume: formatWeight(session.totalVolume, unit, true),
+      totalVolume: formatWeight(sets.reduce((total, set) => total + set.volumeLb, 0), unit, true),
       effortSummary: summary.charAt(0).toUpperCase() + summary.slice(1) + '.',
       newRecords,
       effort: {

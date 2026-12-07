@@ -132,6 +132,7 @@ When running the optional `server-app` sync server, the built-in MCP server expo
   - `swonal://users/{userId}/profile-and-prs`: Lifter strength profiles, estimated 1RMs, and weight unit preferences.
   - `swonal://session/active`: Live in-progress workout session telemetry.
 - **Tools**:
+  - `get_workout_history`: Read a lifter's recent live workouts (default 5, max 20), including their work-in sets in another owner's workout. Deleted sessions and sets are excluded before applying the limit. Sets, PR comparisons, next-weight hints, and `totalVolume` use only that lifter's live sets; legacy sets without a lifter belong to the session owner. The returned volume is calculated from those sets without changing the stored session total.
   - `create_workout_template`: Build personalized multi-block workout routines.
   - `queue_workout_for_session`: Queue an AI-programmed routine directly onto the Tonal screen (even offline, synced via `/ws/sync` & `/api/sync/pull`).
   - `list_workout_templates`, `archive_workout`, `unarchive_workout`: List saved routines (archived ones hidden unless asked; sort newest, recently done or A-Z) and archive one-off routines once done. Archived routines keep their history, can still be started or queued, and can be restored; the kiosk and web lists have the same Archive/Unarchive buttons and sort choices (REST: `GET /api/templates?archived=exclude|only|include&sort=newest|recent|name`, `POST /api/templates/:id/archive` and `/unarchive`).

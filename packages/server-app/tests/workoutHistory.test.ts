@@ -35,14 +35,20 @@ async function makeUser(name: string, weightUnit: 'LB' | 'KG' = 'LB') {
   return user.id;
 }
 
-type SetSpec = [exercise: string, setNumber: number, weightLb: number, reps: number, opts?: { mode?: string; rpe?: number }];
+type SetSpec = [
+  exercise: string,
+  setNumber: number,
+  weightLb: number,
+  reps: number,
+  opts?: { mode?: string; rpe?: number; userId?: string | null; deletedAtMs?: number },
+];
 
 /** A session whose sets are logged 2 minutes apart, starting 3 minutes after `start`. */
 async function makeSession(
   userId: string,
   start: number,
   sets: SetSpec[],
-  opts: { templateId?: string; finished?: boolean } = {}
+  opts: { templateId?: string; finished?: boolean; deletedAtMs?: number } = {}
 ) {
   const finishMs = start + (sets.length * 2 + 5) * 60_000;
   return prisma.workoutSession.create({
@@ -51,6 +57,7 @@ async function makeSession(
       templateId: opts.templateId ?? null,
       startedAt: new Date(start),
       completedAt: opts.finished === false ? null : new Date(finishMs),
+      deletedAtMs: opts.deletedAtMs,
       totalVolume: sets.reduce((a, [, , wt, reps]) => a + wt * reps, 0),
       setLogs: {
         create: sets.map(([ex, setNumber, weightLb, repsCompleted, o], i) => ({
@@ -61,6 +68,8 @@ async function makeSession(
           volumeLb: weightLb * repsCompleted,
           mode: o?.mode ?? 'standard',
           rpe: o?.rpe ?? null,
+          userId: o?.userId ?? null,
+          deletedAtMs: o?.deletedAtMs,
           timestamp: new Date(start + (3 + i * 2) * 60_000),
         })),
       },
@@ -93,6 +102,7 @@ describe('MCP workout history (get_workout_history)', () => {
       bench: await exerciseId('Bench Press'),
       row: await exerciseId('Seated Cable Row'),
       curl: await exerciseId('Bicep Curl'),
+      pallof: await exerciseId('Pallof Press'),
     };
     srv = await createSwonalServer({ port: 0, connectDaemonWs: false });
     baseUrl = `http://127.0.0.1:${srv.port}`;
@@ -419,6 +429,186 @@ describe('MCP workout history (get_workout_history)', () => {
     expect(since.sessions).toHaveLength(2);
     const limited = await getWorkoutHistory({ userId: u, limit: 1 });
     expect(limited.sessions.map((s) => s.id)).toEqual([brokenS.id]);
+  });
+
+  it('excludes deleted workouts and workouts with only deleted sets before applying the limit', async () => {
+    const u = await makeUser('History Live Limit');
+    const live = await makeSession(u, T0, [['bench', 1, 50, 8]]);
+    await makeSession(u, T0 + DAY, [['bench', 1, 100, 8]], { deletedAtMs: T0 + 4 * DAY });
+    await makeSession(u, T0 + 2 * DAY, [['bench', 1, 150, 8, { deletedAtMs: T0 + 4 * DAY }]]);
+
+    const h = await getWorkoutHistory({ userId: u, limit: 1 });
+    expect(h.sessions.map((s) => s.id)).toEqual([live.id]);
+    expect((await getWorkoutHistory({ userId: u, sinceDate: new Date(T0 + DAY).toISOString() })).sessions).toEqual([]);
+  });
+
+  it('counts only live sets and derives their volume without rewriting the stored session total', async () => {
+    const u = await makeUser('History Live Volume');
+    const session = await makeSession(u, T0, [
+      ['bench', 1, 50, 8],
+      ['bench', 2, 150, 5, { deletedAtMs: T0 + DAY }],
+    ]);
+
+    const [s] = (await getWorkoutHistory({ userId: u })).sessions;
+    expect(s.effort.setsDone).toBe(1);
+    expect(exerciseOf(s, 'Bench Press').sets.map((set) => set.weight)).toEqual([50]);
+    expect(s.totalVolume).toBe(400);
+    expect((await prisma.workoutSession.findUniqueOrThrow({ where: { id: session.id } })).totalVolume).toBe(1150);
+  });
+
+  it('includes a partner in another owner\'s workout and keeps legacy null lifters with the owner', async () => {
+    const owner = await makeUser('History Work-In Owner');
+    const partner = await makeUser('History Work-In Partner');
+    const session = await makeSession(owner, T0, [
+      ['bench', 1, 40, 8], // legacy row: the session's owner
+      ['bench', 1, 60, 8, { userId: partner }],
+      ['bench', 2, 45, 8, { userId: owner }],
+      ['bench', 2, 100, 5, { userId: partner, deletedAtMs: T0 + DAY }],
+    ]);
+
+    const partnerHistory = await getWorkoutHistory({ userId: partner });
+    expect(partnerHistory.sessions.map((s) => s.id)).toEqual([session.id]);
+    const [partnerSession] = partnerHistory.sessions;
+    expect(partnerSession.effort.setsDone).toBe(1);
+    expect(exerciseOf(partnerSession, 'Bench Press').sets.map((set) => set.weight)).toEqual([60]);
+    expect(partnerSession.totalVolume).toBe(480);
+
+    const [ownerSession] = (await getWorkoutHistory({ userId: owner })).sessions;
+    expect(ownerSession.effort.setsDone).toBe(2);
+    expect(exerciseOf(ownerSession, 'Bench Press').sets.map((set) => set.weight)).toEqual([40, 45]);
+    expect(ownerSession.totalVolume).toBe(680);
+    const [partnerKg] = (await getWorkoutHistory({ userId: partner, unit: 'KG' })).sessions;
+    expect(partnerKg.totalVolume).toBe(217.7);
+  });
+
+  it('omits an owner\'s partner-only workout safely and does not let it consume the limit', async () => {
+    const owner = await makeUser('History Owner Without Sets');
+    const partner = await makeUser('History Only Partner');
+    await makeSession(owner, T0 + DAY, [['bench', 1, 60, 8, { userId: partner }]]);
+    expect((await getWorkoutHistory({ userId: owner })).sessions).toEqual([]);
+
+    const ownSession = await makeSession(owner, T0, [['bench', 1, 40, 8]]);
+    expect((await getWorkoutHistory({ userId: owner, limit: 1 })).sessions.map((s) => s.id)).toEqual([ownSession.id]);
+  });
+
+  it('preserves one-side effort guidance for a partner\'s work-in sets', async () => {
+    const owner = await makeUser('History One-Side Owner');
+    const partner = await makeUser('History One-Side Partner');
+    const template = await makeTemplate(owner, 'One-Side Work-In', [
+      { blockType: 'STRAIGHT_SET', items: [item('pallof', 1, 8, 20)] },
+    ]);
+    const session = await makeSession(owner, T0, [
+      ['bench', 1, 100, 8],
+      ['pallof', 1, 20, 16, { userId: partner }],
+    ], { templateId: template.id });
+
+    const history = await getWorkoutHistory({ userId: partner });
+    expect(history.sessions.map((s) => s.id)).toEqual([session.id]);
+    const [partnerSession] = history.sessions;
+    expect(partnerSession.totalVolume).toBe(320);
+    expect(partnerSession.exercises).toHaveLength(1);
+    const pallof = exerciseOf(partnerSession, 'Pallof Press');
+    expect(pallof).toMatchObject({ sides: 'one-side', setsDone: 1 });
+    expect(pallof.sets[0]).toMatchObject({ reps: 16, targetReps: 8, likelyBothSides: true });
+    expect(pallof.lastSetSignal?.reading).toMatch(/both sides in one step.*not too easy/);
+    expect(pallof).not.toHaveProperty('extraReps');
+    expect(partnerSession.effort.repsVsTarget).toMatchObject({ compared: 1, hit: 1, over: 0, likelyBothSides: 1 });
+    expect(partnerSession.effortSummary).toContain('1 one-side set logged at about twice target');
+  });
+
+  it('compares a lifter\'s sets across session owners and agrees with the REST overload hint', async () => {
+    const owner = await makeUser('History Comparison Owner');
+    const partner = await makeUser('History Comparison Partner');
+    const older = await makeSession(owner, T0, [
+      ['bench', 1, 180, 8],
+      ['bench', 1, 50, 8, { userId: partner }],
+    ]);
+    const latest = await makeSession(partner, T0 + DAY, [['bench', 1, 55, 8, { userId: partner }]]);
+    await makeSession(owner, T0 + 2 * DAY, [['bench', 1, 190, 8]]);
+
+    const h = await getWorkoutHistory({ userId: partner, limit: 1 });
+    expect(h.sessions.map((s) => s.id)).toEqual([latest.id]);
+    const bench = exerciseOf(h.sessions[0], 'Bench Press');
+    expect(bench.record).toMatchObject({ newPr: true, maxWeight: { before: 50, now: 55 } });
+    expect(bench.nextWeight).toEqual({
+      appRule: { ready: true, weight: 60, change: '+5 lb', basedOn: '55 lb x 8' },
+      current: true,
+    });
+    const restResponse = await fetch(`${baseUrl}/api/overload/${partner}/${ids.bench}`);
+    expect(restResponse.status).toBe(200);
+    expect(await restResponse.json()).toMatchObject({ ready: true, recommendedWeightLb: 60 });
+
+    const all = await getWorkoutHistory({ userId: partner });
+    expect(all.sessions.map((s) => s.id)).toEqual([latest.id, older.id]);
+    expect(exerciseOf(all.sessions[1], 'Bench Press').nextWeight.current).toBe(false);
+  });
+
+  it('excludes deleted comparison sets and their stale max-only record from PRs and next-weight hints', async () => {
+    const u = await makeUser('History Deleted Comparisons');
+    await makeSession(u, T0, [['bench', 1, 40, 8]]);
+    await makeSession(u, T0 + DAY, [['bench', 1, 150, 8, { deletedAtMs: T0 + 5 * DAY }]]);
+    await makeSession(u, T0 + 2 * DAY, [['bench', 1, 180, 8]], { deletedAtMs: T0 + 5 * DAY });
+    await prisma.personalRecord.create({
+      data: { userId: u, exerciseId: ids.bench, maxWeightLb: 180, oneRepMaxEst: 228, updatedAt: new Date(T0 + 2 * DAY + 600_000) },
+    });
+    const latest = await makeSession(u, T0 + 3 * DAY, [['bench', 1, 45, 8]]);
+    await makeSession(u, T0 + 4 * DAY, [['bench', 1, 190, 8, { deletedAtMs: T0 + 5 * DAY }]]);
+
+    const h = await getWorkoutHistory({ userId: u, limit: 20 });
+    const s = h.sessions.find((session) => session.id === latest.id)!;
+    const bench = exerciseOf(s, 'Bench Press');
+    expect(bench.record).toMatchObject({
+      newPr: true,
+      beat: ['e1rm', 'maxWeight'],
+      e1rm: { before: 50.7, now: 57 },
+      maxWeight: { before: 40, now: 45 },
+    });
+    expect(bench.nextWeight).toEqual({
+      appRule: { ready: true, weight: 50, change: '+5 lb', basedOn: '45 lb x 8' },
+      current: true,
+    });
+  });
+
+  it('does not revive a stale stored record when the earliest counted set was deleted', async () => {
+    const u = await makeUser('History Deleted First Record');
+    await makeSession(u, T0, [['bench', 1, 150, 8, { deletedAtMs: T0 + 2 * DAY }]]);
+    await prisma.personalRecord.create({
+      data: { userId: u, exerciseId: ids.bench, maxWeightLb: 150, oneRepMaxEst: 190, updatedAt: new Date(T0 + 600_000) },
+    });
+    const live = await makeSession(u, T0 + DAY, [['bench', 1, 40, 8]]);
+
+    const h = await getWorkoutHistory({ userId: u });
+    expect(h.sessions.map((s) => s.id)).toEqual([live.id]);
+    expect(exerciseOf(h.sessions[0], 'Bench Press').record).toEqual({
+      newPr: false,
+      firstTime: true,
+      e1rm: { now: 50.7 },
+      maxWeight: { now: 40 },
+    });
+  });
+
+  it('returns only the requested lifter\'s live history over MCP, including an empty owner result', async () => {
+    const owner = await makeUser('History MCP Owner');
+    const partner = await makeUser('History MCP Partner');
+    const live = await makeSession(owner, T0, [
+      ['bench', 1, 60, 8, { userId: partner }],
+      ['bench', 2, 100, 8, { userId: partner, deletedAtMs: T0 + 2 * DAY }],
+    ]);
+    await makeSession(partner, T0 + DAY, [['bench', 1, 150, 8]], { deletedAtMs: T0 + 2 * DAY });
+    const client = new Client({ name: 'history-live-lifter-test', version: '1.0.0' });
+    await client.connect(new SSEClientTransport(new URL(`${baseUrl}/mcp/sse`)));
+    try {
+      const result = await client.callTool({ name: 'get_workout_history', arguments: { userId: partner, limit: 1 } });
+      expect(result.isError).not.toBe(true);
+      const history = JSON.parse((result.content as Array<{ text: string }>)[0].text) as History;
+      expect(history.sessions.map((s) => s.id)).toEqual([live.id]);
+      expect(history.sessions[0]).toMatchObject({ totalVolume: 480, effort: { setsDone: 1 } });
+      const empty = await client.callTool({ name: 'get_workout_history', arguments: { userId: owner } });
+      expect(empty.isError).not.toBe(true);
+      expect((JSON.parse((empty.content as Array<{ text: string }>)[0].text) as History).sessions).toEqual([]);
+    } finally {
+      await client.close();
+    }
   });
 
   it('shows weights in kg for a kg lifter (or when asked), and works over MCP', async () => {
