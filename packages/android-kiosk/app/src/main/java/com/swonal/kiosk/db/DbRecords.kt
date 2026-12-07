@@ -349,6 +349,8 @@ data class SyncPullResponse(
 data class RestoreBundleDto(
     val version: Int = 1,
     val exportedAt: String = "",
+    /** Server snapshot watermark; absent from older servers and local JSON exports. */
+    val serverTimeMs: Long? = null,
     val users: List<StoredUserSyncRecord> = emptyList(),
     val exercises: List<StoredExerciseSyncRecord> = emptyList(),
     val templates: List<StoredTemplateSyncRecord> = emptyList(),

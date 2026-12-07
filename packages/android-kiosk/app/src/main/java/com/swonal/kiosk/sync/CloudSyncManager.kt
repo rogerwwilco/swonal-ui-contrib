@@ -248,10 +248,12 @@ class CloudSyncManager(
                 }
             }
             val bundle = SwonalJson.decodeFromString(RestoreBundleDto.serializer(), raw)
-            val now = System.currentTimeMillis()
+            // The kiosk clock can be ahead of the server. Legacy bundles have no snapshot
+            // watermark, so replay from zero rather than skipping intervening server writes.
+            val cursor = bundle.serverTimeMs?.coerceAtLeast(0L) ?: 0L
             db.applyPulledSync(
                 com.swonal.kiosk.db.SyncPullResponse(
-                    serverTimeMs = now,
+                    serverTimeMs = cursor,
                     users = bundle.users,
                     exercises = bundle.exercises,
                     templates = bundle.templates,
@@ -263,7 +265,7 @@ class CloudSyncManager(
                 rebuildWholePrLog = true,
                 inProgress = ::inProgressSessionIds
             )
-            db.setSetting(LocalWorkoutEngine.SETTING_SYNC_CURSOR_MS, now.toString())
+            db.setSetting(LocalWorkoutEngine.SETTING_SYNC_CURSOR_MS, cursor.toString())
             db.setSetting(LocalWorkoutEngine.SETTING_INITIAL_SERVER_IMPORT_DONE, "true")
             onDataPulled()
         }

@@ -72,6 +72,17 @@ The `swonal-data` volume is mounted at `/data` inside the container and stores:
 
 If you prefer a host directory instead of a Docker named volume, replace `swonal-data:/data` in `docker-compose.server.yml` with a bind mount such as `./swonal-data:/data`.
 
+### Restoring a Kiosk from the Server
+
+A cloud restore uses the server's `serverTimeMs` snapshot watermark for the next
+delta pull. The kiosk's clock is used only to display when the restore completed;
+it does not decide which server changes to request. This keeps writes made after
+the snapshot available even when the kiosk clock is ahead of the server.
+
+Restore responses with an omitted, null, or negative watermark resume from zero
+for a full reconciliation. The restore payload remains version 1, and local JSON
+backups can continue to omit the optional watermark.
+
 ### Building from Local Source (Optional)
 
 By default, `docker-compose.server.yml` pulls `ghcr.io/brombomb/swonal-ui:latest`. To build locally from a git checkout instead, comment out `image:` and uncomment the `build:` block in `docker-compose.server.yml` (requires Docker Compose v2.17+ for `additional_contexts`), then run:
