@@ -572,16 +572,52 @@ EOF
   "${ADB[@]}" push --sync "${ROOT_DIR}/packages/tonal-daemon/supervise-daemon.sh" /data/local/tmp/daemon-sync/supervise-daemon.sh
 
   # Starter config.yaml, installed only if the device has none (an existing config is kept).
-  # Standalone installs only need the on-device kiosk to reach the daemon, so bind loopback.
+  # The kiosk owns motor access, including with home-server sync: always seed loopback.
   CONFIG_SEED="$(mktemp)"
-  if [[ -z "${SERVER_URL}" ]]; then
-    sed 's/^  host: "0\.0\.0\.0"/  host: "127.0.0.1"/' "${ROOT_DIR}/packages/tonal-daemon/config.example.yaml" > "${CONFIG_SEED}"
-  else
-    cp "${ROOT_DIR}/packages/tonal-daemon/config.example.yaml" "${CONFIG_SEED}"
-    echo "  [warn] tonal-daemon listens on the LAN (0.0.0.0:8765) for the home server: set daemon.api_token in /data/swonal/packages/tonal-daemon/config.yaml"
-  fi
+  cp "${ROOT_DIR}/packages/tonal-daemon/config.example.yaml" "${CONFIG_SEED}"
   "${ADB[@]}" push "${CONFIG_SEED}" /data/local/tmp/daemon-sync/config.yaml.seed
   rm -f "${CONFIG_SEED}"
+
+  LOCAL_REQ_HASH="$(file_sha256 "${ROOT_DIR}/packages/tonal-daemon/requirements-termux-py38.txt")"
+  REMOTE_REQ_HASH="$("${ADB[@]}" shell "cat /data/swonal/.requirements-py38.sha256 2>/dev/null" | tr -d '\r\n')"
+
+  if [[ "${LOCAL_REQ_HASH}" != "${REMOTE_REQ_HASH}" ]]; then
+    echo "  [termux] Installing Python 3.8-compatible tonal-daemon dependencies in Termux..."
+    if ! run_in_termux "rm -f /data/data/com.termux/files/usr/etc/apt/sources.list.d/game.list /data/data/com.termux/files/usr/etc/apt/sources.list.d/science.list && pkg install -y python && pip install --upgrade \"pip<25\" wheel && pip install --no-cache-dir --no-build-isolation -r /data/local/tmp/daemon-sync/requirements-termux-py38.txt && cd /data/local/tmp/daemon-sync && python3 -c \"import fastapi, uvicorn, pydantic, websockets, serial, serial_asyncio, swolectl, yaml\""; then
+      echo "  [error] Failed to install or verify Python dependencies in Termux." >&2
+      echo "          Make sure Termux has been opened once on the Tonal screen to finish bootstrapping," >&2
+      echo "          then re-run this installer." >&2
+      exit 1
+    fi
+    run_in_termux "apt-get clean 2>/dev/null || true; rm -rf /data/data/com.termux/files/home/.cache /data/data/com.termux/files/usr/var/cache/apt/archives/*.deb /data/data/com.termux/files/usr/tmp/* 2>/dev/null || true" || true
+  else
+    echo "  [termux] Python dependencies unchanged. Skipping pip install."
+  fi
+
+  # Validate the NEW loader against the preserved root-owned config before replacing or
+  # restarting the installed daemon. Android 6 adb shell can report exit 0 on failure, so
+  # require a success sentinel from the config-only process. It opens no motor or listener.
+  echo "  [daemon] Checking configuration before replacing the installed daemon..."
+  DAEMON_CONFIG_CHECK_OUT="$("${ADB[@]}" shell "su -c '
+    export PREFIX=/data/data/com.termux/files/usr
+    export PYTHONHOME=/data/data/com.termux/files/usr
+    export LD_LIBRARY_PATH=/data/data/com.termux/files/usr/lib
+    export PATH=/data/data/com.termux/files/usr/bin:\$PATH
+    CONFIG_TO_CHECK=/data/swonal/packages/tonal-daemon/config.yaml
+    if [ ! -e \"\$CONFIG_TO_CHECK\" ] && [ ! -L \"\$CONFIG_TO_CHECK\" ]; then
+      CONFIG_TO_CHECK=/data/local/tmp/daemon-sync/config.yaml.seed
+    fi
+    cd /data/local/tmp/daemon-sync && python3 -m src.main --check-config \"\$CONFIG_TO_CHECK\" && echo SWONAL_DAEMON_CONFIG_OK
+  '" 2>&1 || true)"
+  DAEMON_CONFIG_CHECK_OUT="$(printf '%s' "${DAEMON_CONFIG_CHECK_OUT}" | tr -d '\r')"
+  if ! printf '%s\n' "${DAEMON_CONFIG_CHECK_OUT}" | grep -qx 'SWONAL_DAEMON_CONFIG_OK'; then
+    printf '%s\n' "${DAEMON_CONFIG_CHECK_OUT}" >&2
+    echo "  [error] Daemon configuration preflight failed; the daemon was not replaced or restarted." >&2
+    echo "          Review /data/swonal/packages/tonal-daemon/config.yaml against config.example.yaml." >&2
+    echo "          Real hardware requires daemon.host: 127.0.0.1 and explicit valid safety settings." >&2
+    echo "          Preserve your resistance limits, motor-write setting, and token, then re-run the installer." >&2
+    exit 1
+  fi
 
   DAEMON_SYNC_OUT="$("${ADB[@]}" shell "su -c '
     mkdir -p /data/swonal/packages/tonal-daemon/src /data/swonal/packages/tonal-daemon/swolectl /data/adb/service.d
@@ -616,22 +652,7 @@ EOF
     exit 1
   fi
 
-  LOCAL_REQ_HASH="$(file_sha256 "${ROOT_DIR}/packages/tonal-daemon/requirements-termux-py38.txt")"
-  REMOTE_REQ_HASH="$("${ADB[@]}" shell "cat /data/swonal/.requirements-py38.sha256 2>/dev/null" | tr -d '\r\n')"
-
-  if [[ "${LOCAL_REQ_HASH}" != "${REMOTE_REQ_HASH}" ]]; then
-    echo "  [termux] Installing Python 3.8-compatible tonal-daemon dependencies in Termux..."
-    if ! run_in_termux "rm -f /data/data/com.termux/files/usr/etc/apt/sources.list.d/game.list /data/data/com.termux/files/usr/etc/apt/sources.list.d/science.list && pkg install -y python && pip install --upgrade \"pip<25\" wheel && pip install --no-cache-dir --no-build-isolation -r /data/swonal/packages/tonal-daemon/requirements-termux-py38.txt && cd /data/swonal/packages/tonal-daemon && python3 -c \"import fastapi, uvicorn, pydantic, websockets, serial, serial_asyncio, swolectl, yaml\""; then
-      echo "  [error] Failed to install or verify Python dependencies in Termux." >&2
-      echo "          Make sure Termux has been opened once on the Tonal screen to finish bootstrapping," >&2
-      echo "          then re-run this installer." >&2
-      exit 1
-    fi
-    run_in_termux "apt-get clean 2>/dev/null || true; rm -rf /data/data/com.termux/files/home/.cache /data/data/com.termux/files/usr/var/cache/apt/archives/*.deb /data/data/com.termux/files/usr/tmp/* 2>/dev/null || true" || true
-    "${ADB[@]}" shell "su -c 'echo \"${LOCAL_REQ_HASH}\" > /data/swonal/.requirements-py38.sha256'"
-  else
-    echo "  [termux] Python dependencies unchanged. Skipping pip install."
-  fi
+  "${ADB[@]}" shell "su -c 'echo \"${LOCAL_REQ_HASH}\" > /data/swonal/.requirements-py38.sha256'"
 
   echo "  [daemon] Restarting tonal-daemon (under its supervisor, which restarts it if it exits)..."
   # Detach daemon startup because start-daemon.sh restarts adbd on the target.

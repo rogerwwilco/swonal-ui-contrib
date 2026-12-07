@@ -234,7 +234,7 @@ Once installed, Swonal Kiosk automatically boots on the Tonal wall display:
 
 - **Switching Between Swonal & Stock Tonal**: Tap the gear icon at the top right of the screen and choose **"Stock Tonal UI"**. A floating button allows you to return to Swonal at any time without rebooting.
 - **Phone Companion & Swocial**: Open `http://<TONAL_IP>:53013/companion` on your smartphone (or scan the on-screen **Companion QR** modal) to queue exercises, adjust weight, build routines, view friends' workouts, and share routines directly over local Wi-Fi.
-- **Hardware Safety**: Pressing **WEIGHT OFF** immediately cuts cable tension locally (`<5ms`). Weights also automatically disengage when switching workouts/exercises, when the kiosk app disconnects (or the `tonal-daemon` watchdog triggers — while remote `/companion` phone disconnects leave active Kiosk resistance untouched), or after 45 seconds of cable inactivity. Optional `DAEMON_API_TOKEN` authentication protects `:8765` across the LAN.
+- **Hardware Safety**: Pressing **WEIGHT OFF** immediately cuts cable tension locally (`<5ms`). Weights also automatically disengage when switching workouts/exercises, when the kiosk app disconnects (or the `tonal-daemon` watchdog triggers — while remote `/companion` phone disconnects leave active Kiosk resistance untouched), or after 45 seconds of cable inactivity. The real-hardware daemon requires a loopback bind; remote clients use the kiosk companion API.
 - **Remote Screen View**: View and control the Tonal display remotely from your computer using:
   ```bash
   ./scripts/scrcpy.sh
@@ -246,6 +246,16 @@ Once installed, Swonal Kiosk automatically boots on the Tonal wall display:
 ## Local Development (Without Hardware)
 
 You can run and test the complete ecosystem on any macOS, Linux, or Windows (WSL2) laptop:
+
+The daemon requires an explicit, valid `packages/tonal-daemon/config.yaml` for real hardware. The installer seeds it from `config.example.yaml` only when no configuration exists. Missing, unreadable, malformed, or unsafe configuration stops startup before hardware initialization; the example file is never an automatic fallback. PyYAML is required on all supported Python versions, including Termux Python 3.8.
+
+The installer validates the staged loader against the preserved configuration before replacing or restarting the daemon. If validation fails, it stops and identifies the configuration to review. You can also run `python3 -m src.main --check-config /path/to/config.yaml` to validate a file without starting hardware or a network listener.
+
+For an existing installation, keep its resistance limits, motor-write setting, and token when reviewing configuration against the example. A real-hardware config must explicitly provide the daemon, serial, and safety settings shown in the example, and `daemon.host` must be loopback. Legacy configs using `0.0.0.0` must be changed to `127.0.0.1` before starting the updated daemon; adding a token does not permit a real-hardware LAN bind.
+
+Safety numbers must be finite and correctly typed. Zero bar-tilt threshold or dwell remains supported for a stricter cutoff. The optional `safety.inactivity_cutoff_sec` retains its existing semantics: omission uses 45 seconds, a positive value selects the timeout, and an explicit zero disables that inactivity cutoff. Optional `safety.experimental_modes_enabled` must be a YAML boolean when present; omission keeps experimental modes disabled. Quoted strings such as `"false"` are rejected.
+
+`--mock`, `MOCK_TONAL=true`, or a valid config with `daemon.mock_mode: true` explicitly selects simulation. Without a config file, the first two use loopback mock defaults with hardware motor writes disabled. An existing invalid file still stops startup. Containers can explicitly set `MOCK_DAEMON_HOST=0.0.0.0` while in mock mode; the supplied Compose configuration publishes the simulator on host loopback. `DAEMON_API_TOKEN` can protect non-loopback mock clients.
 
 ```bash
 # 1. Start the 30Hz Mock Hardware Simulator

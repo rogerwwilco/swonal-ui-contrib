@@ -1,9 +1,9 @@
 daemon:
-  # 127.0.0.1: only the on-device kiosk can reach the daemon (standalone installs).
-  # 0.0.0.0: reachable from the LAN (e.g. a separate home server); then set api_token.
-  host: "0.0.0.0"
+  # Real hardware requires loopback. Remote clients use the kiosk companion API.
+  # Copy this file to config.yaml and review it before starting real hardware.
+  host: "127.0.0.1"
   port: 8765
-  # Shared bearer token required from non-loopback clients (or env DAEMON_API_TOKEN).
+  # Optional bearer token for non-loopback mock clients (or env DAEMON_API_TOKEN).
   # api_token: "change-me"
   mock_mode: false
   watchdog_timeout_sec: 5.0
@@ -19,6 +19,8 @@ serial:
 
 safety:
   allow_motor_commands: true
+  # Experimental ROM curves require an explicit opt-in.
+  experimental_modes_enabled: false
   minimum_resistance_lb: 5.0
   maximum_resistance_lb: 200.0
   bar_tilt_cutoff_enabled: true

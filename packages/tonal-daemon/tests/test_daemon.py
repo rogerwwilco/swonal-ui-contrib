@@ -3287,7 +3287,9 @@ def test_health_reports_configured_resistance_range(monkeypatch):
 
 def test_load_config_reads_yaml_and_logs_source(tmp_path, caplog):
     cfg_file = tmp_path / "config.yaml"
-    cfg_file.write_text('daemon:\n  host: "127.0.0.1"\nsafety:\n  allow_motor_commands: false\n')
+    config = make_test_config(mock_mode=False)
+    config["safety"]["allow_motor_commands"] = False
+    cfg_file.write_text(daemon_main.yaml.safe_dump(config))
     with caplog.at_level("INFO", logger="tonal-daemon"):
         cfg = daemon_main.load_config(str(cfg_file))
     assert cfg["daemon"]["host"] == "127.0.0.1"
@@ -3295,16 +3297,12 @@ def test_load_config_reads_yaml_and_logs_source(tmp_path, caplog):
     assert f"Loaded daemon config from {cfg_file}" in caplog.text
 
 
-def test_load_config_without_pyyaml_reports_ignored_file(tmp_path, monkeypatch, caplog):
+def test_load_config_without_pyyaml_refuses_to_ignore_file(tmp_path, monkeypatch):
     cfg_file = tmp_path / "config.yaml"
     cfg_file.write_text('safety:\n  allow_motor_commands: false\n')
     monkeypatch.setattr(daemon_main, "yaml", None)
-    with caplog.at_level("INFO", logger="tonal-daemon"):
-        cfg = daemon_main.load_config(str(cfg_file))
-    # Falls back to built-in defaults, but says so loudly instead of silently.
-    assert cfg["safety"]["allow_motor_commands"] is True
-    assert "PyYAML is not installed" in caplog.text
-    assert "IGNORED" in caplog.text
+    with pytest.raises(daemon_main.DaemonConfigError, match="PyYAML"):
+        daemon_main.load_config(str(cfg_file))
 
 
 def test_lan_exposure_warning(monkeypatch):

@@ -15,6 +15,7 @@ def use_example_config(monkeypatch):
     """
     real_load_config = daemon_main.load_config
     example = str(daemon_main.BASE_DIR / "config.example.yaml")
+    monkeypatch.setattr(daemon_main, "_cli_mock_override", None)
 
     def load_config(path=None):
         return real_load_config(path or example)

@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 import hmac
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import time
@@ -82,46 +83,141 @@ class MockArmPositionsRequest(BaseModel):
     angle_right: int = 1
 
 
-def load_config(path: Optional[str] = None) -> dict:
-    """Load daemon configuration from config.yaml or fallback to config.example.yaml."""
-    candidates = []
-    if path:
-        candidates.append(Path(path))
-    candidates.extend([BASE_DIR / "config.yaml", BASE_DIR / "config.example.yaml"])
+class DaemonConfigError(RuntimeError):
+    """Startup cannot safely proceed with the requested configuration."""
 
-    cfg: Optional[dict] = None
-    for candidate in candidates:
-        if not candidate.exists():
-            continue
-        if yaml is None:
-            # Without PyYAML every config file is silently skipped and the safety-relevant
-            # built-in defaults below apply instead (e.g. on Termux Python 3.8 installs).
-            logger.error(
-                "Config file %s exists but PyYAML is not installed: it is IGNORED and "
-                "built-in defaults are used. Install it with: pip install pyyaml",
-                candidate,
+
+def _mock_config() -> dict:
+    """Fresh defaults used only after the operator explicitly selects simulation."""
+    return {
+        "daemon": {
+            "host": "127.0.0.1", "port": 8765, "mock_mode": True,
+            "watchdog_timeout_sec": 5.0,
+        },
+        "serial": {
+            "port": "/dev/ttyACM0", "baudrate": 115200,
+            "expected_board": "501-0100_rev004", "expected_firmware": "5.2.18.0",
+        },
+        "safety": {
+            "allow_motor_commands": False,
+            "minimum_resistance_lb": 5.0, "maximum_resistance_lb": 200.0,
+            "bar_tilt_cutoff_enabled": True,
+            "bar_tilt_threshold_delta": 35.0, "bar_tilt_dwell_ms": 250,
+        },
+        "bluetooth": {},
+    }
+
+
+def _validate_config(cfg: dict) -> None:
+    """Reject missing or coerced safety settings before MotorBridge is constructed."""
+    for section in ("daemon", "serial", "safety"):
+        if not isinstance(cfg.get(section), dict):
+            raise DaemonConfigError(f"Configuration requires a {section} mapping")
+    if not isinstance(cfg.get("bluetooth", {}), dict):
+        raise DaemonConfigError("Configuration bluetooth must be a mapping")
+
+    def required(section: str, field: str, kind: type, allow_zero: bool = False):
+        value = cfg[section].get(field)
+        valid = type(value) is kind
+        if kind is float:
+            valid = (
+                type(value) in (int, float)
+                and math.isfinite(value)
+                and (value >= 0 if allow_zero else value > 0)
             )
-            break
-        try:
-            with open(candidate, "r", encoding="utf-8") as handle:
-                cfg = yaml.safe_load(handle) or {}
-            logger.info("Loaded daemon config from %s", candidate)
-            break
-        except Exception as e:
-            logger.error("Failed to parse config %s: %s", candidate, e)
-    if cfg is None:
-        logger.warning("No daemon config loaded; using built-in defaults")
-        cfg = {
-            "daemon": {"host": "0.0.0.0", "port": 8765, "mock_mode": False, "watchdog_timeout_sec": 5.0},
-            "serial": {"port": "/dev/ttyACM0", "baudrate": 115200, "expected_board": "501-0100_rev004", "expected_firmware": "5.2.18.0"},
-            "safety": {"allow_motor_commands": True, "minimum_resistance_lb": 5.0, "maximum_resistance_lb": 200.0, "bar_tilt_cutoff_enabled": True, "bar_tilt_threshold_delta": 35.0, "bar_tilt_dwell_ms": 250},
-            "bluetooth": {},
-        }
+        elif kind is str:
+            valid = isinstance(value, str) and bool(value.strip())
+        if not valid:
+            raise DaemonConfigError(f"Invalid or missing {section}.{field}")
+        return value
 
-    if _cli_mock_override is True:
-        cfg.setdefault("daemon", {})["mock_mode"] = True
-    elif os.getenv("MOCK_TONAL", "").strip().lower() in {"1", "true", "yes"}:
-        cfg.setdefault("daemon", {})["mock_mode"] = True
+    mock_mode = required("daemon", "mock_mode", bool)
+    host = required("daemon", "host", str)
+    if not mock_mode and host not in {"127.0.0.1", "::1", "localhost"}:
+        raise DaemonConfigError("Real hardware requires daemon.host to be loopback (127.0.0.1)")
+    port = required("daemon", "port", int)
+    if not 1 <= port <= 65535:
+        raise DaemonConfigError("daemon.port must be between 1 and 65535")
+    required("daemon", "watchdog_timeout_sec", float)
+    if "api_token" in cfg["daemon"] and not isinstance(cfg["daemon"]["api_token"], str):
+        raise DaemonConfigError("daemon.api_token must be a string")
+    for field in ("port", "expected_board", "expected_firmware"):
+        required("serial", field, str)
+    if required("serial", "baudrate", int) <= 0:
+        raise DaemonConfigError("serial.baudrate must be positive")
+    required("safety", "allow_motor_commands", bool)
+    minimum = required("safety", "minimum_resistance_lb", float)
+    maximum = required("safety", "maximum_resistance_lb", float)
+    if minimum < 5.0:
+        raise DaemonConfigError("safety.minimum_resistance_lb must be at least 5.0")
+    if not minimum <= maximum <= 200.0:
+        raise DaemonConfigError("safety.maximum_resistance_lb must be between the minimum and 200.0")
+    required("safety", "bar_tilt_cutoff_enabled", bool)
+    required("safety", "bar_tilt_threshold_delta", float, allow_zero=True)
+    required("safety", "bar_tilt_dwell_ms", float, allow_zero=True)
+    if "experimental_modes_enabled" in cfg["safety"]:
+        required("safety", "experimental_modes_enabled", bool)
+    if "inactivity_cutoff_sec" in cfg["safety"]:
+        # Preserve the existing explicit zero-disable option; NaN/Inf must not disable it.
+        required("safety", "inactivity_cutoff_sec", float, allow_zero=True)
+
+
+def load_config(path: Optional[str] = None) -> dict:
+    """Load exactly the requested file; only explicit simulation may omit config.yaml."""
+    mock_requested = _cli_mock_override is True or os.getenv("MOCK_TONAL", "").strip().lower() in {
+        "1", "true", "yes",
+    }
+    candidate = Path(path) if path is not None else BASE_DIR / "config.yaml"
+    using_mock_defaults = False
+    try:
+        with open(candidate, "r", encoding="utf-8") as handle:
+            document = handle.read()
+    except FileNotFoundError:
+        if path is not None or not mock_requested:
+            raise DaemonConfigError(f"Required daemon config is missing: {candidate}") from None
+        cfg = _mock_config()
+        using_mock_defaults = True
+    except (OSError, UnicodeError):
+        raise DaemonConfigError(f"Cannot read daemon config: {candidate}") from None
+    else:
+        if yaml is None:
+            raise DaemonConfigError("PyYAML is required to load daemon config; install pyyaml")
+        try:
+            cfg = yaml.safe_load(document)
+        except yaml.YAMLError:
+            # Parser errors can contain the source line, including a token. Never echo it.
+            raise DaemonConfigError(f"Cannot parse daemon config: {candidate}") from None
+        if not isinstance(cfg, dict):
+            raise DaemonConfigError("Daemon config must contain a mapping")
+        for section in ("daemon", "serial", "safety", "bluetooth"):
+            if section in cfg and not isinstance(cfg[section], dict):
+                raise DaemonConfigError(f"Configuration {section} must be a mapping")
+        configured_mock = cfg.get("daemon", {}).get("mock_mode")
+        if "mock_mode" in cfg.get("daemon", {}) and type(configured_mock) is not bool:
+            raise DaemonConfigError("daemon.mock_mode must be a boolean")
+        if mock_requested or configured_mock is True:
+            # Partial mock configs are useful locally. A real config receives no defaults.
+            defaults = _mock_config()
+            for section in ("daemon", "serial", "safety", "bluetooth"):
+                cfg[section] = dict(defaults[section], **cfg.get(section, {}))
+            cfg["daemon"]["mock_mode"] = True
+
+    if "MOCK_DAEMON_HOST" in os.environ:
+        if cfg.get("daemon", {}).get("mock_mode") is not True:
+            raise DaemonConfigError("MOCK_DAEMON_HOST requires explicit mock mode")
+        cfg["daemon"]["host"] = os.environ["MOCK_DAEMON_HOST"]
+    if "DAEMON_PORT" in os.environ:
+        try:
+            cfg["daemon"]["port"] = int(os.environ["DAEMON_PORT"])
+        except (ValueError, KeyError):
+            raise DaemonConfigError("DAEMON_PORT requires a valid daemon.port") from None
+    _validate_config(cfg)
+    if cfg["daemon"]["mock_mode"]:
+        cfg["safety"]["allow_motor_commands"] = False
+    if using_mock_defaults:
+        logger.info("Using explicit mock configuration defaults")
+    else:
+        logger.info("Loaded daemon config from %s", candidate)
     return cfg
 
 
@@ -296,7 +392,9 @@ def _is_authorized_request(client_host: str, auth_header: Optional[str], query_t
         return True
     expected = _configured_daemon_token()
     if not expected:
-        return True
+        # Only the deliberately initialized simulator permits tokenless remote clients.
+        # A missing config/token must never grant access to real or uninitialized hardware.
+        return motor is not None and motor.mock_mode is True
     provided = ""
     if auth_header and auth_header.lower().startswith("bearer "):
         provided = auth_header[7:].strip()
@@ -681,13 +779,21 @@ def entry_point() -> None:
     parser.add_argument(
         "--mock", action="store_true", help="Enable mock hardware loop"
     )
+    parser.add_argument(
+        "--check-config", metavar="PATH",
+        help="Validate a configuration file without starting hardware or a listener",
+    )
     args = parser.parse_args()
     if args.mock:
         _cli_mock_override = True
 
+    if args.check_config is not None:
+        load_config(args.check_config)
+        return
+
     config = load_config()
-    host = config.get("daemon", {}).get("host", "0.0.0.0")
-    port = int(os.getenv("DAEMON_PORT", config.get("daemon", {}).get("port", 8765)))
+    host = config["daemon"]["host"]
+    port = config["daemon"]["port"]
 
     import uvicorn
 
