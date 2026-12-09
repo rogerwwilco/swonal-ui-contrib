@@ -30,6 +30,10 @@ class AutoCompleteSetTimerTest {
         var left = bottom
         var right = bottom
         var fired = 0
+        /** Reps added by hand on top of [reps] (the lifter's +1 / −1); passed as `heldReps`. */
+        var handReps = 0
+        /** The caller's set ([SetRepTracker.generation]). */
+        var setGeneration = 0L
 
         fun frame(leftVel: Double = 0.0, rightVel: Double = 0.0): Boolean {
             val f = TelemetryFrame(
@@ -38,7 +42,10 @@ class AutoCompleteSetTimerTest {
                 leftCable = CableData(position = left, velocity = leftVel),
                 rightCable = CableData(position = right, velocity = rightVel)
             )
-            val result = timer.onFrame(now, f, setKey, context, durationSec)
+            val result = timer.onFrame(
+                now, f, setKey, context, durationSec,
+                repCount = reps, heldReps = reps + handReps, setGeneration = setGeneration
+            )
             if (result) fired++
             now += frameMs
             return result
@@ -117,6 +124,182 @@ class AutoCompleteSetTimerTest {
         sim.weightOn = false
         sim.hold(15_000)
         assertNull(sim.timer.countdown)
+        assertEquals(0, sim.fired)
+    }
+
+    @Test
+    fun `a set counted only by hand starts the countdown when the weight turns off, never before`() {
+        val sim = Sim(durationSec = 5)
+        // Weight on, the board counts nothing, the lifter taps +1 three times: nothing under load.
+        sim.hold(500)
+        sim.handReps = 3
+        sim.hold(3_000)
+        assertNull(sim.timer.countdown)
+        // Weight off: armed as a counted set would be, and fires once.
+        sim.weightOn = false
+        sim.frame()
+        assertNotNull(sim.timer.countdown)
+        sim.hold(5_200)
+        assertEquals(1, sim.fired)
+        sim.hold(3_000)
+        assertEquals(1, sim.fired)
+
+        // Logged (the caller's set ends, count 0); the next set is again counted only by hand: the
+        // fire before doesn't hold it off.
+        sim.setGeneration++
+        sim.handReps = 0
+        sim.frame()
+        assertNull(sim.timer.countdown)
+        sim.weightOn = true
+        sim.hold(500)
+        sim.handReps = 2
+        sim.hold(500)
+        sim.weightOn = false
+        sim.frame()
+        assertNotNull(sim.timer.countdown)
+        sim.hold(5_200)
+        assertEquals(2, sim.fired)
+    }
+
+    @Test
+    fun `a workout start before the first frame doesn't hold off a set counted only by hand`() {
+        val sim = Sim(durationSec = 5)
+        // The routine start cancels the countdown before any telemetry reached the timer.
+        sim.timer.cancel()
+        sim.hold(500) // weight on, the board counts nothing
+        sim.handReps = 2
+        sim.hold(500)
+        sim.weightOn = false
+        sim.frame()
+        assertNotNull(sim.timer.countdown)
+        sim.hold(5_200)
+        assertEquals(1, sim.fired)
+    }
+
+    @Test
+    fun `reps already on the counter at the first frame still don't arm it after an early cancel`() {
+        val sim = Sim(durationSec = 5)
+        sim.timer.cancel()
+        sim.reps = 4 // counted before this timer saw a frame (an app restart mid-set)
+        sim.hold(500)
+        sim.weightOn = false
+        sim.hold(6_000)
+        assertNull(sim.timer.countdown)
+        assertEquals(0, sim.fired)
+    }
+
+    @Test
+    fun `reps on the counter at the first frame plus a +1 don't make a set counted only by hand`() {
+        for (earlyCancel in listOf(false, true)) {
+            val sim = Sim(durationSec = 5)
+            if (earlyCancel) sim.timer.cancel()
+            sim.reps = 4 // counted before this timer saw a frame (an app restart mid-set): its baseline
+            sim.hold(500)
+            sim.handReps = 1
+            sim.hold(300)
+            sim.weightOn = false
+            sim.hold(6_000)
+            assertNull(sim.timer.countdown, "earlyCancel=$earlyCancel")
+            assertEquals(0, sim.fired, "earlyCancel=$earlyCancel")
+        }
+    }
+
+    @Test
+    fun `a counted set taken back to 0 runs no countdown, a +1 back restarts it, and a cancel still holds it off`() {
+        val sim = Sim(durationSec = 5)
+        sim.rep()
+        sim.rep()
+        sim.weightOn = false
+        sim.frame()
+        assertNotNull(sim.timer.countdown)
+        // −2: nothing to log, so no countdown (and no fire that logs nothing and then holds it off).
+        sim.handReps = -2
+        sim.frame()
+        assertNull(sim.timer.countdown)
+        sim.hold(6_000)
+        assertEquals(0, sim.fired)
+        // +1 back on the same set: it runs again and fires.
+        sim.handReps = -1
+        sim.frame()
+        assertNotNull(sim.timer.countdown)
+        sim.hold(5_200)
+        assertEquals(1, sim.fired)
+
+        // A ✕ on a set taken to 0 and back still holds it off.
+        val other = Sim(durationSec = 5)
+        other.rep()
+        other.weightOn = false
+        other.frame()
+        other.timer.cancel()
+        other.handReps = -1
+        other.frame()
+        other.handReps = 0
+        other.hold(6_000)
+        assertNull(other.timer.countdown)
+        assertEquals(0, other.fired)
+    }
+
+    @Test
+    fun `rearmUnlessCancelledSince re-arms after the caller's own cancel, but not after a later one`() {
+        val sim = Sim(durationSec = 5)
+        sim.rep()
+        sim.weightOn = false
+        sim.timer.cancel()
+        sim.timer.rearmUnlessCancelledSince(sim.timer.cancels)
+        sim.frame()
+        assertNotNull(sim.timer.countdown, "no cancel since its own: re-armed")
+
+        val other = Sim(durationSec = 5)
+        other.rep()
+        other.weightOn = false
+        other.timer.cancel()
+        val own = other.timer.cancels
+        other.timer.cancel() // a ✕ after it
+        other.timer.rearmUnlessCancelledSince(own)
+        other.hold(6_000)
+        assertNull(other.timer.countdown)
+        assertEquals(0, other.fired)
+    }
+
+    @Test
+    fun `a tap with the weight off and no weight-off edge for it starts nothing`() {
+        val sim = Sim(durationSec = 5)
+        sim.weightOn = false
+        sim.hold(500)
+        sim.handReps = 1
+        sim.hold(6_000)
+        assertNull(sim.timer.countdown)
+        assertEquals(0, sim.fired)
+    }
+
+    @Test
+    fun `a hand-counted countdown stops at 0, comes back with a tap, and a cancel holds it off`() {
+        val sim = Sim(durationSec = 5)
+        sim.hold(300)
+        sim.handReps = 2
+        sim.hold(300)
+        sim.weightOn = false
+        sim.frame()
+        assertNotNull(sim.timer.countdown)
+        // Taken back to 0: nothing to log, the countdown stops.
+        sim.handReps = 0
+        sim.frame()
+        assertNull(sim.timer.countdown)
+        // +1 again on the same set: it runs again.
+        sim.handReps = 1
+        sim.frame()
+        assertNotNull(sim.timer.countdown)
+        // ✕: held off, also across taps, until the set ends.
+        sim.timer.cancel()
+        sim.handReps = 2
+        sim.hold(6_000)
+        assertNull(sim.timer.countdown)
+        assertEquals(0, sim.fired)
+        // A re-grip that the board counts nothing in doesn't clear the ✕ either, as for a counted set.
+        sim.weightOn = true
+        sim.hold(300)
+        sim.weightOn = false
+        sim.hold(6_000)
         assertEquals(0, sim.fired)
     }
 

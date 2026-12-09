@@ -128,6 +128,14 @@ class SwonalPreferences(context: Context) {
             }
         }
 
+    fun hasPendingWorkInStop(server: String): Boolean = prefs.getBoolean("workInStop:$server", false)
+
+    fun setPendingWorkInStop(server: String, pending: Boolean) {
+        val editor = prefs.edit()
+        if (pending) editor.putBoolean("workInStop:$server", true) else editor.remove("workInStop:$server")
+        editor.apply()
+    }
+
     /** Local web host URL for in-app GeckoView and Companion links. */
     val localWebBaseUrl: String
         get() = "http://127.0.0.1:$embeddedPort"
@@ -171,6 +179,18 @@ class SwonalPreferences(context: Context) {
             prefs.edit().putBoolean(KEY_LOCAL_HTTPS_ENABLED, value).apply()
         }
 
+    var experimentalModesEnabled: Boolean
+        get() = prefs.getBoolean(KEY_EXPERIMENTAL_MODES_ENABLED, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_EXPERIMENTAL_MODES_ENABLED, value).apply()
+        }
+
+    var experimentalModesSyncPending: Boolean
+        get() = prefs.getBoolean(KEY_EXPERIMENTAL_MODES_SYNC_PENDING, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_EXPERIMENTAL_MODES_SYNC_PENDING, value).apply()
+        }
+
     var lastKnownAuthEnabled: Boolean
         get() = prefs.getBoolean(KEY_AUTH_ENABLED, false)
         set(value) {
@@ -201,6 +221,35 @@ class SwonalPreferences(context: Context) {
         get() = ScreenSleepPolicy.normalizeTimeout(prefs.getInt(KEY_SCREEN_SLEEP_TIMEOUT_MIN, 0))
         set(value) {
             prefs.edit().putInt(KEY_SCREEN_SLEEP_TIMEOUT_MIN, ScreenSleepPolicy.normalizeTimeout(value)).apply()
+        }
+
+    /** Preferred screen brightness percentage (5..100, default 85). */
+    var screenBrightnessPct: Int
+        get() = com.swonal.kiosk.util.ScreenBrightnessControl.clampPercent(
+            prefs.getInt(KEY_SCREEN_BRIGHTNESS_PCT, com.swonal.kiosk.util.ScreenBrightnessControl.DEFAULT_PERCENT)
+        )
+        set(value) {
+            prefs.edit()
+                .putInt(KEY_SCREEN_BRIGHTNESS_PCT, com.swonal.kiosk.util.ScreenBrightnessControl.clampPercent(value))
+                .apply()
+        }
+
+    /** Whether Stock Tonal UI & motor service are explicitly disabled system-wide via Admin & System. */
+    var stockTonalDisabled: Boolean
+        get() = prefs.getBoolean(KEY_STOCK_TONAL_DISABLED, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_STOCK_TONAL_DISABLED, value).apply()
+        }
+
+    /**
+     * "Turn the screen fully off while sleeping" (default on). Needs root: Sleep then writes 0 to
+     * the backlight node instead of stopping at Android's minimum brightness. Without root it has
+     * no effect. See [com.swonal.kiosk.util.BacklightOff].
+     */
+    var screenSleepBacklightOff: Boolean
+        get() = prefs.getBoolean(KEY_SCREEN_SLEEP_BACKLIGHT_OFF, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SCREEN_SLEEP_BACKLIGHT_OFF, value).apply()
         }
 
     /**
@@ -277,13 +326,6 @@ class SwonalPreferences(context: Context) {
             prefs.edit().putBoolean(KEY_DEV_MODE, value).apply()
         }
 
-    /** Device-local opt-in to the new History screen while it is built (not synced). */
-    var tryNewHistory: Boolean
-        get() = prefs.getBoolean(KEY_TRY_NEW_HISTORY, false)
-        set(value) {
-            prefs.edit().putBoolean(KEY_TRY_NEW_HISTORY, value).apply()
-        }
-
     /** Version of the Safety & Liability Notice acknowledged by the user (0 = not yet accepted). */
     var safetyDisclaimerAcceptedVersion: Int
         get() = prefs.getInt(KEY_SAFETY_DISCLAIMER_VERSION, 0)
@@ -305,6 +347,22 @@ class SwonalPreferences(context: Context) {
         set(value) {
             prefs.edit().putString(KEY_CACHED_EXERCISES, value).apply()
         }
+
+    /**
+     * Each lifter's workout-screen layout ([com.swonal.kiosk.model.WorkoutLayoutCodec] JSON) by user id.
+     * Kept on this kiosk only (not synced). Read once at start-up.
+     */
+    fun workoutLayoutJsonByUser(): Map<String, String> =
+        prefs.all.mapNotNull { (key, value) ->
+            val userId = key.removePrefix(KEY_WORKOUT_LAYOUT_PREFIX)
+            if (key.startsWith(KEY_WORKOUT_LAYOUT_PREFIX) && userId.isNotEmpty() && value is String) userId to value else null
+        }.toMap()
+
+    /** Saves a lifter's layout JSON; null (today's layout) removes the entry. */
+    fun setWorkoutLayoutJson(userId: String, json: String?) {
+        val key = KEY_WORKOUT_LAYOUT_PREFIX + userId
+        prefs.edit().apply { if (json == null) remove(key) else putString(key, json) }.apply()
+    }
 
     fun clearCredentials() {
         prefs.edit()
@@ -387,6 +445,51 @@ class SwonalPreferences(context: Context) {
         String(cipher.doFinal(ct), Charsets.UTF_8)
     }
 
+    // --- Heart Rate Preferences (per profile + workout checkpoint) ---
+
+    var heartRateDraft: String?
+        get() = prefs.getString(KEY_HEART_RATE_DRAFT, null)
+        set(value) {
+            if (value.isNullOrBlank()) prefs.edit().remove(KEY_HEART_RATE_DRAFT).apply()
+            else prefs.edit().putString(KEY_HEART_RATE_DRAFT, value).apply()
+        }
+
+    fun getHeartRateMaxHr(userId: String): Int =
+        prefs.getInt("$KEY_HR_MAX_PREFIX$userId", 190).coerceIn(110, 230)
+
+    fun setHeartRateMaxHr(userId: String, maxHr: Int) {
+        prefs.edit().putInt("$KEY_HR_MAX_PREFIX$userId", maxHr.coerceIn(110, 230)).apply()
+    }
+
+    fun getHeartRateZonesCsv(userId: String): String? =
+        prefs.getString("$KEY_HR_ZONES_PREFIX$userId", null)
+
+    fun setHeartRateZonesCsv(userId: String, csv: String?) {
+        val key = "$KEY_HR_ZONES_PREFIX$userId"
+        if (csv.isNullOrBlank()) prefs.edit().remove(key).apply()
+        else prefs.edit().putString(key, csv).apply()
+    }
+
+    fun getHeartRateSensor(userId: String): Pair<String, String>? {
+        val addr = prefs.getString("$KEY_HR_SENSOR_ADDR_PREFIX$userId", null)?.takeIf { it.isNotBlank() } ?: return null
+        val name = prefs.getString("$KEY_HR_SENSOR_NAME_PREFIX$userId", null)?.takeIf { it.isNotBlank() } ?: "Heart rate sensor"
+        return addr to name
+    }
+
+    fun setHeartRateSensor(userId: String, address: String, name: String) {
+        prefs.edit()
+            .putString("$KEY_HR_SENSOR_ADDR_PREFIX$userId", address)
+            .putString("$KEY_HR_SENSOR_NAME_PREFIX$userId", name)
+            .apply()
+    }
+
+    fun clearHeartRateSensor(userId: String) {
+        prefs.edit()
+            .remove("$KEY_HR_SENSOR_ADDR_PREFIX$userId")
+            .remove("$KEY_HR_SENSOR_NAME_PREFIX$userId")
+            .apply()
+    }
+
     companion object {
         const val DEFAULT_SERVER_URL = "http://127.0.0.1:3000"
         const val DEFAULT_DAEMON_URL = "http://127.0.0.1:8765"
@@ -410,18 +513,28 @@ class SwonalPreferences(context: Context) {
         private const val KEY_SOUND_MUTED = "sound_muted"
         private const val KEY_ROUTINE_SORT = "routine_sort"
         private const val KEY_DEV_MODE = "developer_mode"
-        private const val KEY_TRY_NEW_HISTORY = "try_new_history"
         private const val KEY_CACHED_USERS = "cached_users_json"
         private const val KEY_CACHED_EXERCISES = "cached_exercises_json"
         private const val KEY_BUG_REPORT_WEBHOOK_URL = "bug_report_webhook_url"
         private const val KEY_LOCAL_HTTPS_ENABLED = "local_https_enabled"
         private const val KEY_SCREEN_SLEEP_TIMEOUT_MIN = "screen_sleep_timeout_min"
+        private const val KEY_SCREEN_SLEEP_BACKLIGHT_OFF = "screen_sleep_backlight_off"
+        private const val KEY_SCREEN_BRIGHTNESS_PCT = "screen_brightness_pct"
+        private const val KEY_STOCK_TONAL_DISABLED = "stock_tonal_disabled"
         private const val KEY_BOOT_TAKE_OVER_MOTOR = "boot_take_over_motor"
         private const val KEY_BOOT_KEEP_WIFI_ADB = "boot_keep_wifi_adb"
         private const val KEY_LAST_BOOT_MOTOR_OUTCOME = "last_boot_motor_outcome"
         private const val KEY_LAST_BOOT_DAEMON_PRESENCE = "last_boot_daemon_presence"
         private const val KEY_BOOT_MOTOR_NOTICE_DISMISSED = "boot_motor_notice_dismissed"
         private const val KEY_SAFETY_DISCLAIMER_VERSION = "safety_disclaimer_accepted_version"
+        private const val KEY_WORKOUT_LAYOUT_PREFIX = "workout_screen_prefs_"
+        private const val KEY_HEART_RATE_DRAFT = "heart_rate_draft_json"
+        private const val KEY_HR_MAX_PREFIX = "hr_max_"
+        private const val KEY_HR_ZONES_PREFIX = "hr_zones_"
+        private const val KEY_HR_SENSOR_ADDR_PREFIX = "hr_sensor_addr_"
+        private const val KEY_HR_SENSOR_NAME_PREFIX = "hr_sensor_name_"
+        private const val KEY_EXPERIMENTAL_MODES_ENABLED = "experimental_modes_enabled"
+        private const val KEY_EXPERIMENTAL_MODES_SYNC_PENDING = "experimental_modes_sync_pending"
 
         fun normalizeBaseUrl(raw: String, fallback: String = DEFAULT_SERVER_URL): String {
             val trimmed = raw.trim().removeSuffix("/")

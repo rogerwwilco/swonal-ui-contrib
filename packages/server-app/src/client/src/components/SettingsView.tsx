@@ -62,6 +62,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ swonal, onAuthLock }
     templates,
     exercises,
     refreshBootstrap,
+    isSyncHub,
   } = swonal;
 
   const accentTextColor = getContrastTextColor(activeUser?.accentColor ?? '#00F0FF');
@@ -892,20 +893,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ swonal, onAuthLock }
       >
         <div className="max-w-3xl mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <a
-              href="/"
-              className="elevated-pill px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 hover:opacity-90"
-            >
-              <ArrowLeft size={15} />
-              <span>Kiosk</span>
-            </a>
-            <a
-              href="/companion"
-              className="elevated-pill px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 hover:opacity-90"
-            >
-              <Smartphone size={15} />
-              <span>Companion</span>
-            </a>
+            {!isSyncHub ? (
+              <>
+                <a
+                  href="/"
+                  className="elevated-pill px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 hover:opacity-90"
+                >
+                  <ArrowLeft size={15} />
+                  <span>Kiosk</span>
+                </a>
+                <a
+                  href="/companion"
+                  className="elevated-pill px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 hover:opacity-90"
+                >
+                  <Smartphone size={15} />
+                  <span>Companion</span>
+                </a>
+              </>
+            ) : (
+              <a
+                href="/"
+                className="elevated-pill px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 hover:opacity-90"
+              >
+                <ArrowLeft size={15} />
+                <span>Hub</span>
+              </a>
+            )}
             <a
               href="/history"
               className="elevated-pill px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 hover:opacity-90"
@@ -918,9 +931,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ swonal, onAuthLock }
               className="elevated-pill px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 hover:opacity-90"
             >
               <Wrench size={15} style={{ color: 'var(--accent-primary)' }} />
-              <span>Admin</span>
+              <span>{isSyncHub ? 'Catalog' : 'Admin'}</span>
             </a>
-            <h1 className="text-lg font-black ml-1">Application Settings</h1>
+            <h1 className="text-lg font-black ml-1">
+              {isSyncHub ? 'Server Settings' : 'Application Settings'}
+            </h1>
           </div>
         </div>
       </header>
@@ -936,7 +951,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ swonal, onAuthLock }
             [
               { id: 'users', label: 'Users', icon: Users },
               { id: 'friends', label: 'Swocial', icon: Share2 },
-              { id: 'ai', label: 'AI', icon: Bot },
+              { id: 'ai', label: isSyncHub ? 'MCP' : 'AI', icon: isSyncHub ? Server : Bot },
               { id: 'network', label: 'Network', icon: Globe },
               { id: 'security', label: 'Security', icon: ShieldCheck },
             ] as const
@@ -1794,9 +1809,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ swonal, onAuthLock }
           </div>
         )}
 
-        {/* AI TAB */}
+        {/* AI / MCP TAB */}
         {activeTab === 'ai' && (
           <div className="space-y-6">
+            {!isSyncHub && (
             <section className="surface-card rounded-3xl p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex items-center gap-2.5">
@@ -1922,6 +1938,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ swonal, onAuthLock }
             </div>
           </form>
         </section>
+            )}
 
         {/* Model Context Protocol (MCP) Server */}
         <section className="surface-card rounded-3xl p-6 space-y-4">

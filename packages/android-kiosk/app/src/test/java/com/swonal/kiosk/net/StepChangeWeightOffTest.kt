@@ -1596,6 +1596,7 @@ class StepChangeWeightOffTest {
         clearCommands()
         repo.logCompletedSet(10)
         withTimeout(5_000) { while (repo.uiStateFlow.value.currentStepIdx != 1) delay(20) }
+        withTimeout(5_000) { while (accessoriesSent() != listOf("ROPE")) delay(20) }
         assertEquals(listOf("expect:ROPE", "set:ROPE"), attachmentCommands())
 
         // Next: the squat item's pick.
@@ -2911,6 +2912,29 @@ class StepChangeWeightOffTest {
     }
 
     @Test
+    fun `a Companion weight for the surviving lifter replaces an ended pair's owed weight`() = withRepo {
+        startRepo()
+        val sessionId = workInFreeLift()
+        withEmbeddedServer { port ->
+            val (ws, received) = companion(port)
+            daemonReports(weightOn = true)
+            assertEquals(201, postSet(port, sessionId, userId("Alex"), shownExerciseId(), weightLb = 50.0).first)
+            awaitOwedWeight(50.0)
+            repo.setPartnerMode(false)
+            clearCommands()
+            ws.send(stepLoad("replacement", "HANDLES", 45.0, userId("Bea")))
+            received.awaitStepLoad("replacement", "owed")
+            assertTrue(commands("set_weight").isEmpty())
+            whileDaemonStreams(weightOn = false) {
+                received.awaitStepLoad("replacement", "sent")
+                withTimeout(5_000) { while (commands("set_weight").isEmpty()) delay(20) }
+            }
+            assertEquals(listOf("set_weight:45.0!"), motorLog().filter { it.startsWith("set_weight") })
+            ws.close(1000, null)
+        }
+    }
+
+    @Test
     fun `a partner's owed Work-In weight doesn't go out once the next lifter is shown`() = withRepo {
         startRepo()
         val sessionId = workInFreeLift()
@@ -3115,6 +3139,42 @@ class StepChangeWeightOffTest {
     }
 
     @Test
+    fun `a cancelled Work In rotation holds the logged routine step`() = withRepo {
+        startRoutine()
+        val pair = listOf(userId("Alex"), userId("Bea"))
+        repo.localEngine.setPartnerMode(true, pair)
+        repo.localEngine.beforeWorkInRotationForTest = {
+            repo.localEngine.beforeWorkInRotationForTest = null
+            repo.localEngine.setPartnerMode(false)
+        }
+        val finished = CompletableDeferred<Unit>()
+        repo.beforeLogSetFinishForTest = { finished.complete(Unit) }
+        repo.logCompletedSet(8)
+        withTimeout(5_000) { finished.await() }
+        assertEquals(1, setsLogged())
+        assertOnStep(0, "Bench Press")
+        assertTrue(commands("set_weight").isEmpty())
+    }
+
+    @Test
+    fun `stopping and restarting the same pair cancels a pending phone rotation`() = withRepo {
+        startRepo()
+        val sessionId = workInFreeLift()
+        repo.beforeRemoteRotationForTest = {
+            repo.setPartnerMode(false)
+            repo.localEngine.setPartnerMode(true, listOf(userId("Alex"), userId("Bea")))
+        }
+        withEmbeddedServer { port ->
+            val (code, body) = postSet(port, sessionId, userId("Alex"), shownExerciseId(), weightLb = 50.0)
+            assertEquals(201, code)
+            assertTrue(body["partnerRotation"].let { it == null || it is JsonNull })
+            assertEquals(true, body["partnerTurnHeld"]?.jsonPrimitive?.booleanOrNull)
+        }
+        assertEquals(userId("Alex"), repo.localEngine.getSessionState().activeUserId)
+        assertNull(repo.owedWeightForTest())
+    }
+
+    @Test
     fun `a lifter tapped while a phone's set is refreshing keeps the kiosk over the Work-In rotation`() = withRepo {
         startRepo()
         val sessionId = workInFreeLift()
@@ -3183,19 +3243,21 @@ class StepChangeWeightOffTest {
     fun `no Work-In rotation from a phone once the kiosk shows another lifter than the one who logged`() = withRepo {
         startRepo()
         val sessionId = workInFreeLift()
+        val outsider = repo.localEngine.createUser("Outside").id
         repo.handleLocalTelemetryFrame(TelemetryFrame(weightEnabled = true))
         // The lifter changes by a path other than a tap here (seq unchanged): the shown lifter is checked too.
         val hookRan = CompletableDeferred<Unit>()
         repo.beforeRemoteRotationForTest = {
             repo.beforeRemoteRotationForTest = null
             hookRan.complete(Unit)
-            repo.localEngine.setActiveUser(userId("Bea"))
+            repo.localEngine.setActiveUser(outsider)
             repo.refreshAppState()
-            assertEquals(userId("Bea"), repo.uiStateFlow.value.activeUser?.id)
+            assertEquals(outsider, repo.uiStateFlow.value.activeUser?.id)
         }
         withEmbeddedServer { port ->
             val (code, body) = postSet(port, sessionId, userId("Alex"), shownExerciseId(), weightLb = 50.0)
             assertEquals(201, code, "$body")
+            assertEquals(true, body["partnerTurnHeld"]?.jsonPrimitive?.booleanOrNull, "$body")
             assertTrue(body["partnerRotation"].let { it == null || it is JsonNull }, "no rotation started: $body")
         }
         assertTrue(hookRan.isCompleted, "the phone's log never reached its Work-In rotation")

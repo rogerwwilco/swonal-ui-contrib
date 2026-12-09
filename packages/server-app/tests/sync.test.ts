@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_USERS } from '../prisma/seed';
 import { prisma } from '../src/server/db';
 import { createSwonalServer, SwonalServerHandle } from '../src/server/index';
+import { SYNC_PROTOCOL_VERSION } from '../src/server/routes/syncRoutes';
 import { clearPendingQueuedWorkout, getUserStrengthHistory, queueWorkoutForSession } from '../src/server/mcp/mcpServer';
 import { createRotatingSqliteBackup } from '../src/server/services/backupService';
 import { invalidateRuntimeSettingsCache } from '../src/server/services/runtimeSettings';
@@ -756,5 +757,23 @@ describe('Optional Server Sync, Tombstones, 24/7 MCP Queue & Backups', () => {
     const snapPath = await createRotatingSqliteBackup(prisma, tempBackupDir);
     expect(fs.existsSync(snapPath)).toBe(true);
     expect(fs.statSync(snapPath).size).toBeGreaterThan(4096);
+  });
+
+  it('exposes syncProtocolVersion on /api/health, /api/sync/status, and /api/sync/pull', async () => {
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    expect(healthRes.status).toBe(200);
+    const healthJson = (await healthRes.json()) as { syncProtocolVersion?: number };
+    expect(healthJson.syncProtocolVersion).toBe(SYNC_PROTOCOL_VERSION);
+
+    const statusRes = await fetch(`${baseUrl}/api/sync/status`);
+    expect(statusRes.status).toBe(200);
+    const statusJson = (await statusRes.json()) as { ok?: boolean; syncProtocolVersion?: number };
+    expect(statusJson.ok).toBe(true);
+    expect(statusJson.syncProtocolVersion).toBe(SYNC_PROTOCOL_VERSION);
+
+    const pullRes = await fetch(`${baseUrl}/api/sync/pull?since=0`);
+    expect(pullRes.status).toBe(200);
+    const pullJson = (await pullRes.json()) as { syncProtocolVersion?: number };
+    expect(pullJson.syncProtocolVersion).toBe(SYNC_PROTOCOL_VERSION);
   });
 });

@@ -68,4 +68,12 @@ class BugReportSanitizerTest {
         assertTrue(out.startsWith("... [truncated"))
         assertEquals(true, out.length < longLog.length)
     }
+
+    @Test
+    fun `redacts Spotify account name from librespot daemon logs`() {
+        val raw = "2026-12-06 INFO Librespot AP session authenticated as Spotify user: secret_spotify_handle_42\n"
+        val out = BugReportSanitizer.sanitize(raw)
+        assertFalse(out.contains("secret_spotify_handle_42"))
+        assertTrue(out.contains("Librespot AP session authenticated as Spotify user: [REDACTED_ACCOUNT]"))
+    }
 }

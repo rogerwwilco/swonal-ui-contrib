@@ -60,7 +60,7 @@ class SetEditDialog : HistoryModalDialog() {
             (layoutParams as LinearLayout.LayoutParams).topMargin = dp(14)
         }
         root.addView(preview)
-        root.addView(bodyText("Totals and PRs are recalculated. You can undo for a few seconds."))
+        root.addView(bodyText("Totals, PRs and awards are recalculated. You can undo for a few seconds."))
         val (actions, save) = actionRow("Save", destructive = false) { save() }
         saveButton = save
         root.addView(actions)

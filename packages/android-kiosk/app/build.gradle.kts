@@ -1,10 +1,44 @@
 import java.net.URI
+import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 
 plugins {
-    id("com.android.application")
-    id("org.jetbrains.kotlin.android")
-    id("org.jetbrains.kotlin.plugin.serialization")
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.kotlin.serialization)
+}
+
+fun readRepoVersion(versionFile: File): String? {
+    if (!versionFile.isFile) return null
+    for (rawLine in versionFile.readLines()) {
+        val line = rawLine.substringBefore('#').trim()
+        if (line.isEmpty()) continue
+        val value = if ('=' in line) line.substringAfter('=').trim() else line
+        if (value.isNotEmpty()) return value
+    }
+    return null
+}
+
+fun deriveVersionCode(versionName: String): Int {
+    val core = versionName.substringBefore('-').substringBefore('+').trim()
+    val parts = core.split('.')
+    if (parts.size < 3) {
+        throw GradleException(
+            "Cannot derive Android versionCode from versionName '$versionName': expected MAJOR.MINOR.PATCH"
+        )
+    }
+    val major = parts[0].toIntOrNull()
+    val minor = parts[1].toIntOrNull()
+    val patch = parts[2].toIntOrNull()
+    if (major == null || minor == null || patch == null || major < 0 || minor < 0 || patch < 0) {
+        throw GradleException("Invalid numeric components in versionName '$versionName'")
+    }
+    if (minor >= 100 || patch >= 100) {
+        throw GradleException(
+            "Cannot derive Android versionCode from versionName '$versionName': minor ($minor) and patch ($patch) must both be < 100"
+        )
+    }
+    return major * 10000 + minor * 100 + patch
 }
 
 android {
@@ -15,10 +49,12 @@ android {
         applicationId = "com.swonal.kiosk"
         minSdk = 23
         targetSdk = 34
-        val propVersionCode = (project.findProperty("swonalVersionCode") as String?)?.toIntOrNull()
+        val repoVersionName = readRepoVersion(rootProject.file("../../version.properties"))
         val propVersionName = (project.findProperty("swonalVersionName") as String?)?.trim()?.takeIf { it.isNotEmpty() }
-        versionCode = propVersionCode ?: 10101
-        versionName = propVersionName ?: "1.1.1"
+        val resolvedVersionName = propVersionName ?: repoVersionName ?: "2.21.0"
+        val propVersionCode = (project.findProperty("swonalVersionCode") as String?)?.toIntOrNull()
+        versionName = resolvedVersionName
+        versionCode = propVersionCode ?: deriveVersionCode(resolvedVersionName)
         val bugWebhook = (project.findProperty("swonalBugReportWebhook") as String?)?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: System.getenv("SWONAL_BUG_REPORT_WEBHOOK")?.trim().orEmpty()
@@ -56,13 +92,23 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            val requireReleaseSigning =
+                (project.findProperty("swonalRequireReleaseSigning") as String?)?.toBoolean() == true
+            val releaseSigningConfig = signingConfigs.findByName("release")
+            if (requireReleaseSigning && releaseSigningConfig == null) {
+                throw GradleException(
+                    "Release signing is required (-PswonalRequireReleaseSigning=true) but no release keystore is configured. " +
+                        "Set SWONAL_KEYSTORE_PATH (and SWONAL_KEYSTORE_PASSWORD, SWONAL_KEY_ALIAS, SWONAL_KEY_PASSWORD)."
+                )
+            }
+            signingConfig = releaseSigningConfig ?: signingConfigs.getByName("debug")
         }
     }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        isCoreLibraryDesugaringEnabled = true
     }
 
     kotlinOptions {
@@ -72,6 +118,25 @@ android {
     buildFeatures {
         viewBinding = true
         buildConfig = true
+    }
+
+    lint {
+        error += "NewApi"
+        // Work around exponential recursion hang in androidx.fragment:fragment:1.8.5
+        // UnsafeFragmentLifecycleObserverDetector.RecursiveMethodVisitor on large Fragments.
+        disable += setOf(
+            "FragmentLiveDataObserve",
+            "FragmentBackPressedCallback",
+            "FragmentAddMenuProvider",
+            // Pre-existing non-API-23 issues: GeckoView transitive NotificationUtil (Android 13+),
+            // StockOverlayService foregroundServiceType (Android 14+, kiosk runs API 23), and
+            // obtainStyledAttributes(intArrayOf(...)) literal index in RoutineBuilderDialog.
+            "NotificationPermission",
+            "ForegroundServiceType",
+            "ResourceType"
+        )
+        abortOnError = true
+        checkReleaseBuilds = false
     }
 
     testOptions {
@@ -89,54 +154,60 @@ android {
 }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("com.google.android.material:material:1.12.0")
-    implementation("androidx.constraintlayout:constraintlayout:2.1.4")
-    implementation("androidx.recyclerview:recyclerview:1.3.2")
-    implementation("androidx.activity:activity-ktx:1.9.3")
-    implementation("androidx.fragment:fragment-ktx:1.8.5")
-    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.appcompat)
+    implementation(libs.google.material)
+    implementation(libs.androidx.constraintlayout)
+    implementation(libs.androidx.recyclerview)
+    implementation(libs.androidx.activity.ktx)
+    implementation(libs.androidx.fragment.ktx)
+    implementation(libs.androidx.lifecycle.runtime.ktx)
 
     // Embedded modern WebView engine (Mozilla GeckoView 140 ESR for arm64-v8a, minSdk 21+)
     // Replaces Android 6.0's obsolete System WebView v44 so /history, /settings, /admin render 100% in-app.
-    implementation("org.mozilla.geckoview:geckoview-arm64-v8a:140.0.20250707120347")
+    implementation(libs.geckoview.arm64)
 
     // Networking & Serialization
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation(libs.okhttp)
+    implementation(libs.kotlinx.serialization.json)
+    implementation(libs.kotlinx.coroutines.android)
 
     // Media & Images (API 23 compatible)
-    implementation("io.coil-kt:coil:2.7.0")
-    implementation("io.coil-kt:coil-svg:2.7.0")
-    implementation("androidx.media3:media3-exoplayer:1.4.1")
-    implementation("androidx.media3:media3-ui:1.4.1")
+    implementation(libs.coil)
+    implementation(libs.coil.svg)
+    implementation(libs.androidx.media3.exoplayer)
+    implementation(libs.androidx.media3.ui)
 
     // Native QR Code generation
-    implementation("com.google.zxing:core:3.5.3")
+    implementation(libs.zxing.core)
 
     // Bundled Modern SQLite (SQLite 3.46+ for API 23 compatibility & UPSERT/WAL/VACUUM INTO)
-    implementation("androidx.sqlite:sqlite:2.5.1")
-    implementation("androidx.sqlite:sqlite-bundled:2.5.1")
+    implementation(libs.androidx.sqlite)
+    implementation(libs.androidx.sqlite.bundled)
 
     // Embedded lightweight HTTP & WebSocket server for serverless LAN Companion & local web views
-    implementation("org.nanohttpd:nanohttpd:2.3.1")
-    implementation("org.nanohttpd:nanohttpd-websocket:2.3.1")
+    implementation(libs.nanohttpd)
+    implementation(libs.nanohttpd.websocket)
 
     // Offline on-device Speech-to-Text (Vosk over AudioRecord — zero Google Services required)
-    implementation("net.java.dev.jna:jna:5.13.0@aar")
-    implementation("com.alphacephei:vosk-android:0.3.47")
+    implementation(libs.jna) {
+        artifact { type = "aar" }
+    }
+    implementation(libs.vosk.android)
 
     // Pure-Java X.509 certificate generator for optional on-device HTTPS (:53443)
-    implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
+    implementation(libs.bouncycastle.bcpkix)
+
+    // BZip2 decompression for BSDIFF40 incremental APK delta updates (desugared for API 23)
+    coreLibraryDesugaring(libs.desugar.jdk.libs)
+    implementation(libs.commons.compress)
 
     // Unit Tests (JUnit 5 + MockWebServer + Host JVM Bundled SQLite)
-    testImplementation("org.junit.jupiter:junit-jupiter:5.11.3")
-    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
-    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
-    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
-    testImplementation("androidx.sqlite:sqlite-bundled-jvm:2.5.1")
+    testImplementation(libs.junit.jupiter)
+    testRuntimeOnly(libs.junit.platform.launcher)
+    testImplementation(libs.okhttp.mockwebserver)
+    testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.androidx.sqlite.bundled.jvm)
 }
 
 configurations.matching { it.name.contains("UnitTest") }.configureEach {
@@ -184,23 +255,61 @@ android.sourceSets.getByName("main").assets.srcDir(catalogAssetsDir)
 val syncVoskModel by tasks.registering {
     val modelName = "vosk-model-small-en-us-0.15"
     val modelUrl = "https://alphacephei.com/vosk/models/$modelName.zip"
+    val expectedSha256 = "30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498"
     val modelAssetsDir = file("src/main/assets/$modelName")
     val manifestFile = file("${modelAssetsDir.path}/asset-manifest.txt")
+    val cacheDir = System.getenv("SWONAL_VOSK_CACHE_DIR")
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { File(it) }
+        ?: file("${layout.buildDirectory.get().asFile}/tmp")
     outputs.dir(modelAssetsDir)
     onlyIf { !file("${modelAssetsDir.path}/am/final.mdl").exists() || !manifestFile.exists() }
     doLast {
-        val tmpZip = file("${layout.buildDirectory.get().asFile}/tmp/$modelName.zip")
-        tmpZip.parentFile.mkdirs()
-        if (!tmpZip.exists() || tmpZip.length() < 10_000_000L) {
-            logger.lifecycle("syncVoskModel: Downloading $modelUrl ...")
-            URI(modelUrl).toURL().openStream().use { input ->
-                tmpZip.outputStream().use { output -> input.copyTo(output) }
+        fun sha256Hex(target: File): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            target.inputStream().buffered().use { input ->
+                val buffer = ByteArray(8192)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    digest.update(buffer, 0, read)
+                }
             }
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        }
+
+        val cachedZip = File(cacheDir, "$modelName.zip")
+        cachedZip.parentFile?.mkdirs()
+        if (!cachedZip.exists() || cachedZip.length() < 10_000_000L) {
+            logger.lifecycle("syncVoskModel: Downloading $modelUrl ...")
+            val tempDownload = File(cacheDir, "$modelName.zip.part")
+            try {
+                URI(modelUrl).toURL().openStream().use { input ->
+                    tempDownload.outputStream().use { output -> input.copyTo(output) }
+                }
+                if (cachedZip.exists()) cachedZip.delete()
+                if (!tempDownload.renameTo(cachedZip)) {
+                    tempDownload.copyTo(cachedZip, overwrite = true)
+                    tempDownload.delete()
+                }
+            } catch (e: Exception) {
+                tempDownload.delete()
+                throw e
+            }
+        }
+        val actualSha256 = sha256Hex(cachedZip)
+        if (!actualSha256.equals(expectedSha256, ignoreCase = true)) {
+            cachedZip.delete()
+            throw GradleException(
+                "syncVoskModel: SHA-256 mismatch for ${cachedZip.path}. " +
+                    "Expected $expectedSha256, got $actualSha256. Corrupted archive deleted."
+            )
         }
         modelAssetsDir.deleteRecursively()
         modelAssetsDir.mkdirs()
         val relPaths = mutableListOf<String>()
-        ZipInputStream(tmpZip.inputStream().buffered()).use { zis ->
+        ZipInputStream(cachedZip.inputStream().buffered()).use { zis ->
             while (true) {
                 val entry = zis.nextEntry ?: break
                 val stripped = entry.name.removePrefix("$modelName/").trimStart('/')
@@ -218,7 +327,7 @@ val syncVoskModel by tasks.registering {
             }
         }
         manifestFile.writeText(relPaths.sorted().joinToString("\n") + "\n")
-        logger.lifecycle("syncVoskModel: Bundled ${relPaths.size} files into ${modelAssetsDir.path}")
+        logger.lifecycle("syncVoskModel: Bundled ${relPaths.size} files into ${modelAssetsDir.path} (SHA-256 verified)")
     }
 }
 

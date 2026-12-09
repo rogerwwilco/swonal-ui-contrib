@@ -2,6 +2,102 @@
 
 Short, human-readable release notes for Swonal UI. Each version section below is automatically published to GitHub Releases and displayed inside the Android Kiosk **App Update** dialog.
 
+## [2.29.0](https://github.com/brombomb/swonal-ui/compare/v2.28.0...v2.29.0) (2026-12-08)
+
+
+### New Features
+
+* **kiosk,release:** sync tonal-daemon in OTA updates and fix Update Available click handling ([#233](https://github.com/brombomb/swonal-ui/issues/233)) ([72f3403](https://github.com/brombomb/swonal-ui/commit/72f34039c0d070c1a6dd25ee7c318f5f69326401))
+* **kiosk:** add system Disable Stock Tonal toggle and Screen Brightness slider ([#232](https://github.com/brombomb/swonal-ui/issues/232)) ([6a18c42](https://github.com/brombomb/swonal-ui/commit/6a18c425e4a3f53984e5a584750e501b23b261ac))
+
+## [2.28.0](https://github.com/brombomb/swonal-ui/compare/v2.27.0...v2.28.0) (2026-12-08)
+
+
+### New Features
+
+* **kiosk:** −1 / +1 on COMPLETED REPS to correct a rep the board missed ([#190](https://github.com/brombomb/swonal-ui/issues/190)) ([0988287](https://github.com/brombomb/swonal-ui/commit/098828740c2de591a30ec67389ab810fcc990b28))
+* **kiosk:** add Converse with Agent live voice session (Hermes Gateway) ([#131](https://github.com/brombomb/swonal-ui/issues/131)) ([6b8e047](https://github.com/brombomb/swonal-ui/commit/6b8e0478632116e22a3a0b132807e4fe4a7ac972))
+* **kiosk:** award medals on the History calendar ([#216](https://github.com/brombomb/swonal-ui/issues/216)) ([831e979](https://github.com/brombomb/swonal-ui/commit/831e979f83fb669c111f1a907d14a797acc1c872))
+* **kiosk:** award queries and award text ([#205](https://github.com/brombomb/swonal-ui/issues/205)) ([7b96126](https://github.com/brombomb/swonal-ui/commit/7b96126eb014822f6bd95c1b6a30299483d648ee))
+* **kiosk:** awards card in the post-workout summary ([#207](https://github.com/brombomb/swonal-ui/issues/207)) ([3a4708a](https://github.com/brombomb/swonal-ui/commit/3a4708a58da16115da734ce67ac0fc28d37199a3))
+* **kiosk:** awards on workout detail and Lifetime ([#214](https://github.com/brombomb/swonal-ui/issues/214)) ([0e8e17f](https://github.com/brombomb/swonal-ui/commit/0e8e17fc93ff328a1d1e4ec23579fc45c4b15013))
+* **kiosk:** Awards tab in History ([#209](https://github.com/brombomb/swonal-ui/issues/209)) ([9a7d5e7](https://github.com/brombomb/swonal-ui/commit/9a7d5e792f64bd902b6b16f14437ef0c104573b2))
+* **kiosk:** celebrate awards when a set earns them ([#210](https://github.com/brombomb/swonal-ui/issues/210)) ([b65edfc](https://github.com/brombomb/swonal-ui/commit/b65edfc0a93907d7878bea85667cf1db071bdf00))
+* **kiosk:** turn the backlight fully off while the screen sleeps (root) ([#186](https://github.com/brombomb/swonal-ui/issues/186)) ([55c51a1](https://github.com/brombomb/swonal-ui/commit/55c51a12f9cfac1126b4795b849fb1bc283ee9de))
+* **kiosk:** type a routine step's weight, sets and reps on a keypad ([#212](https://github.com/brombomb/swonal-ui/issues/212)) ([3b3ac7e](https://github.com/brombomb/swonal-ui/commit/3b3ac7e993ac7481114e8777435c14a20df9b78e))
+
+
+### Bug Fixes
+
+* **kiosk:** update RepAdjustRepositoryTest to call setPartnerMode(true) ([374bc00](https://github.com/brombomb/swonal-ui/commit/374bc00e0f7135b669e26db610bf7fc856462bf9))
+
+## [2.27.0](https://github.com/brombomb/swonal-ui/compare/v2.26.1...v2.27.0) (2026-12-07)
+
+
+### New Features
+
+* **wear-mobile:** auto-update with BSDIFF40 deltas, matching Wear APK push, and Find Tonal rescan ([#226](https://github.com/brombomb/swonal-ui/issues/226)) ([e413d1e](https://github.com/brombomb/swonal-ui/commit/e413d1e6661d1daafaf1d44c8c943fb44b3c84ab))
+
+## [2.26.1](https://github.com/brombomb/swonal-ui/compare/v2.26.0...v2.26.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **kiosk:** save local DB backups and exports natively and handle GeckoView downloads ([#228](https://github.com/brombomb/swonal-ui/issues/228)) ([029cbf0](https://github.com/brombomb/swonal-ui/commit/029cbf0b7c2e7d41faadf359dca90d21e235f914))
+
+## [2.26.0](https://github.com/brombomb/swonal-ui/compare/v2.25.0...v2.26.0) (2026-12-07)
+
+
+### New Features
+
+* **kiosk,release:** generate and verify BSDIFF40 deltas from the last 5 stable releases ([#225](https://github.com/brombomb/swonal-ui/issues/225)) ([8c75442](https://github.com/brombomb/swonal-ui/commit/8c75442a0f427a742b724f1ed5b9085994437c26))
+* **server-app:** responsive desktop Sync Hub workspace, live Tonal status, and catalog-only Docker seeding ([#224](https://github.com/brombomb/swonal-ui/issues/224)) ([7fbb14a](https://github.com/brombomb/swonal-ui/commit/7fbb14a1c451c18d4c4c3aa05e29e56e9d8242bc))
+
+## [2.25.0](https://github.com/brombomb/swonal-ui/compare/v2.24.0...v2.25.0) (2026-12-07)
+
+
+### New Features
+
+* **kiosk:** award rules engine for achievements ([#202](https://github.com/brombomb/swonal-ui/issues/202)) ([b61808a](https://github.com/brombomb/swonal-ui/commit/b61808aee0cbdaf4c61ea331cea08d6049f378e6))
+* **kiosk:** copy a routine to another lifter from the Workout Library ([#213](https://github.com/brombomb/swonal-ui/issues/213)) ([f566c01](https://github.com/brombomb/swonal-ui/commit/f566c0129c8bbaa6fce137fc274b4b47e88e62c3))
+* **wear-mobile:** native Jetpack Compose 4-tab Android Companion with Swonal branding and mDNS discovery ([#198](https://github.com/brombomb/swonal-ui/issues/198)) ([185e456](https://github.com/brombomb/swonal-ui/commit/185e456f250325f74c5d7c2ae66bd3858a90e308))
+
+## [2.24.0](https://github.com/brombomb/swonal-ui/compare/v2.23.0...v2.24.0) (2026-12-07)
+
+
+### New Features
+
+* **docker:** build and publish multi-arch server/MCP container images to GHCR ([#194](https://github.com/brombomb/swonal-ui/issues/194)) ([9bad831](https://github.com/brombomb/swonal-ui/commit/9bad831a4c070f7c9a8e594e295e8a9438e9aedf))
+
+## [2.23.0](https://github.com/brombomb/swonal-ui/compare/v2.22.0...v2.23.0) (2026-12-07)
+
+
+### New Features
+
+* **daemon,kiosk,server-app:** add opt-in experimental Tonal V1 firmware ROM resistance modes ([#128](https://github.com/brombomb/swonal-ui/issues/128)) ([b6978ee](https://github.com/brombomb/swonal-ui/commit/b6978ee62e9cb46b6dc08aaef71c5d5f38a1839c))
+* group household profiles in a dropdown ([#193](https://github.com/brombomb/swonal-ui/issues/193)) ([e8a5d76](https://github.com/brombomb/swonal-ui/commit/e8a5d76908f9e9bf14eff81397b312e358bc4af3))
+* **kiosk,server-app,wear:** add wearable heart rate monitoring, Pixel Watch 5 Wear OS companion, and Google Health Connect ([#160](https://github.com/brombomb/swonal-ui/issues/160)) ([9072cbf](https://github.com/brombomb/swonal-ui/commit/9072cbffc1fd43a2c534cacf88b00d1c2c9232ed))
+* **kiosk:** award celebration design for the PR overlay ([#203](https://github.com/brombomb/swonal-ui/issues/203)) ([20b6bba](https://github.com/brombomb/swonal-ui/commit/20b6bba68798537eb863bffc240af397d5ddbbd7))
+* **kiosk:** History Summary opens on the last 7 days, with 7/30-day windows ([#201](https://github.com/brombomb/swonal-ui/issues/201)) ([dd3ba36](https://github.com/brombomb/swonal-ui/commit/dd3ba36b4f4364dbf23986e6f236fb6a8cab65ae))
+* **kiosk:** make the new History the only History; open it on Summary (History PR 16) ([#200](https://github.com/brombomb/swonal-ui/issues/200)) ([ee9e00c](https://github.com/brombomb/swonal-ui/commit/ee9e00c4e3f0cb92b9640208d7ecb9b45e9ab94e))
+* **kiosk:** per-profile rest timer settings (On/Off and Default Rest) ([#191](https://github.com/brombomb/swonal-ui/issues/191)) ([e374122](https://github.com/brombomb/swonal-ui/commit/e37412287f8281daf7ff0554cc3f50adecc64354))
+* **kiosk:** weekly streak flame on the active lifter's pill ([#204](https://github.com/brombomb/swonal-ui/issues/204)) ([62096ed](https://github.com/brombomb/swonal-ui/commit/62096edc8aac9ac73dddb93081296da15eb1a63a))
+
+
+### Bug Fixes
+
+* **kiosk:** enable StreakFlame unconditionally after PR [#200](https://github.com/brombomb/swonal-ui/issues/200) removed tryNewHistory ([cfec4eb](https://github.com/brombomb/swonal-ui/commit/cfec4eb22569bd6592a5516bf9821aa0e7a59519))
+* **kiosk:** PR celebration review fixes that [#184](https://github.com/brombomb/swonal-ui/issues/184) left out ([#178](https://github.com/brombomb/swonal-ui/issues/178)) ([b72b893](https://github.com/brombomb/swonal-ui/commit/b72b8930e82c3f62d4269600a98e163135f7aacb))
+* **kiosk:** read the Lifetime tab's numbers under one database lock ([#187](https://github.com/brombomb/swonal-ui/issues/187)) ([89db9e0](https://github.com/brombomb/swonal-ui/commit/89db9e01cdfd577cec0d763a41fbd379debd5a71))
+* **work-in:** let lifters choose their partner ([#195](https://github.com/brombomb/swonal-ui/issues/195)) ([004fb70](https://github.com/brombomb/swonal-ui/commit/004fb703771d4b18d177c41839b02781b4947222))
+
+## [2.22.0](https://github.com/brombomb/swonal-ui/compare/v2.21.0...v2.22.0) (2026-12-07)
+
+
+### New Features
+
+* **kiosk,release:** add incremental BSDIFF40 delta APK updates ([#171](https://github.com/brombomb/swonal-ui/issues/171)) ([208b7bc](https://github.com/brombomb/swonal-ui/commit/208b7bc15e41ae9acf898e85df475bb92319bab0))
+
 ## [2.21.0](https://github.com/brombomb/swonal-ui/compare/v2.20.0...v2.21.0) (2026-12-06)
 
 

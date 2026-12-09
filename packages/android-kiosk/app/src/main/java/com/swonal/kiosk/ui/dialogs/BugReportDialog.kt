@@ -79,7 +79,7 @@ class BugReportDialog : BaseSwonalDialog() {
         body.addView(noteInput)
 
         val includeLogsCheck = CheckBox(requireContext()).apply {
-            text = "Attach sanitized diagnostic logs (IPs, tokens, emails & profile names stripped)"
+            text = "Attach anonymized diagnostic logs (app logcat, daemon log, root & boot status — IPs, tokens, emails & profile names stripped)"
             isChecked = true
             textSize = 12f
             setTextColor(p.textPrimary)
@@ -148,14 +148,20 @@ class BugReportDialog : BaseSwonalDialog() {
             statusText.text = "Collecting & scrubbing diagnostic logs..."
 
             val t = repo.telemetryFlow.value
+            val latestUi = repo.uiStateFlow.value
             val ctx = BugReportContext(
                 userNote = noteInput.text.toString(),
                 includeLogs = includeLogsCheck.isChecked,
-                syncModeLabel = ui.syncMode.label,
-                daemonConnected = ui.daemonConnected,
+                syncModeLabel = latestUi.syncMode.label,
+                daemonConnected = latestUi.daemonConnected,
                 daemonState = "${t.mode}/${t.profileMode}, weightOn=${t.weightEnabled}",
-                pendingSyncCount = ui.pendingSyncCount,
-                redactNames = ui.users.map { it.name }
+                pendingSyncCount = latestUi.pendingSyncCount,
+                redactNames = latestUi.users.map { it.name },
+                localDaemonUrl = latestUi.localDaemonUrl,
+                localDaemonConnected = repo.localDaemon.connected.value,
+                lastBootMotorOutcome = prefs.lastBootMotorOutcome?.wireValue,
+                lastBootDaemonPresence = prefs.lastBootDaemonPresence?.wireValue,
+                takeOverMotorOnBoot = prefs.takeOverMotorOnBoot
             )
 
             viewLifecycleOwner.lifecycleScope.launch {

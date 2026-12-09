@@ -21,39 +21,45 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.swonal.kiosk.SwonalApp
 import com.swonal.kiosk.history.HistoryCalendar.PeriodKind
-import com.swonal.kiosk.net.SwonalPreferences
 import com.swonal.kiosk.net.SwonalRepository
 import com.swonal.kiosk.theme.SwonalFonts
 import com.swonal.kiosk.theme.SwonalPalette
 import com.swonal.kiosk.theme.SwonalThemeTokens
 import com.swonal.kiosk.ui.dialogs.BaseSwonalDialog
-import com.swonal.kiosk.ui.dialogs.HistoryDialog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
-/** Opens the History screen chosen by the "Try new History" switch. */
+/** Opens the History screen. */
 object HistoryEntry {
     const val TAG = "history"
 
-    fun create(prefs: SwonalPreferences): DialogFragment =
-        if (prefs.tryNewHistory) HistoryScreen() else HistoryDialog()
+    internal enum class Open { SKIP, BLOCKED_BY_WEIGHT, SHOW }
 
-    /** Shows History once; the new screen is never presented over the dial while weight is engaged. */
+    /** Shows History once; it is never presented over the dial while weight is engaged. */
     fun show(fm: FragmentManager, app: SwonalApp) {
-        if (fm.isStateSaved || fm.findFragmentByTag(TAG) != null) return
-        if (blockedByWeight(app.prefs.tryNewHistory) { app.repository.isWeightCurrentlyEngaged() }) {
-            Toast.makeText(app, "Turn weight off to open History", Toast.LENGTH_SHORT).show()
-            return
+        val open = decide(
+            stateSaved = fm.isStateSaved,
+            alreadyShown = fm.findFragmentByTag(TAG) != null,
+        ) { app.repository.isWeightCurrentlyEngaged() }
+        when (open) {
+            Open.SKIP -> Unit
+            Open.BLOCKED_BY_WEIGHT -> Toast.makeText(app, "Turn weight off to open History", Toast.LENGTH_SHORT).show()
+            Open.SHOW -> HistoryScreen().show(fm, TAG)
         }
-        create(app.prefs).show(fm, TAG)
     }
 
-    /** Only the new screen is gated; the legacy dialog opens as before. */
-    internal fun blockedByWeight(tryNewHistory: Boolean, weightEngaged: () -> Boolean): Boolean =
-        tryNewHistory && weightEngaged()
+    /** Weight is only read when History would otherwise open. */
+    internal fun decide(stateSaved: Boolean, alreadyShown: Boolean, weightEngaged: () -> Boolean): Open = when {
+        stateSaved || alreadyShown -> Open.SKIP
+        weightEngaged() -> Open.BLOCKED_BY_WEIGHT
+        else -> Open.SHOW
+    }
 }
+
+/** The tab bar, left to right. History opens on the first tab (Summary) unless a saved tab is restored. */
+internal fun historyTabs(): List<HistoryPage> = listOf(SummaryTab(), CalendarTab(), ExercisesTab(), PrsTab(), LifetimeTab(), AwardsTab())
 
 /**
  * New full-screen History (design §4): lifter pills that apply to every tab, the tab bar, and a
@@ -66,7 +72,7 @@ class HistoryScreen : BaseSwonalDialog(), HistoryNavigator {
 
     override val isFullScreen: Boolean = true
 
-    private val tabs: List<HistoryPage> = listOf(CalendarTab(), SummaryTab(), ExercisesTab(), PrsTab(), LifetimeTab())
+    private val tabs: List<HistoryPage> = historyTabs()
     private val backStack = HistoryBackStack()
     private var selectedLifterId = ""
     private var selectedTab = 0

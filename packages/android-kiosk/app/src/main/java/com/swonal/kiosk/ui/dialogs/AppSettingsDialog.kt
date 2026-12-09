@@ -22,7 +22,10 @@ import com.swonal.kiosk.history.HistoryCalendar
 import com.swonal.kiosk.model.AccessoryCatalog
 import com.swonal.kiosk.model.ArmPositionSets
 import com.swonal.kiosk.model.AutoCompleteSetTimer
+import com.swonal.kiosk.model.RestTimerSettings
 import com.swonal.kiosk.model.ColorMath
+import com.swonal.kiosk.model.WorkoutCard
+import com.swonal.kiosk.model.WorkoutLayout
 import com.swonal.kiosk.net.AppUpdateManager
 import com.swonal.kiosk.net.BugReportContext
 import com.swonal.kiosk.net.BugReportSender
@@ -32,6 +35,7 @@ import com.swonal.kiosk.net.UpdateCheckResult
 import com.swonal.kiosk.server.EmbeddedSwonalServer
 import com.swonal.kiosk.theme.SwonalFonts
 import com.swonal.kiosk.theme.SwonalThemeTokens
+import com.swonal.kiosk.ui.MainActivity
 import com.swonal.kiosk.ui.PressFeedback
 import com.swonal.kiosk.util.IsoTime
 import com.swonal.kiosk.util.ScreenSleepPolicy
@@ -43,7 +47,7 @@ import java.util.Locale
 /**
  * Full-page native Kiosk Application Settings & Hardware Admin screen
  * (replaces GeckoView /settings and /admin on-device with zero nested modal jumps):
- *   - Tab 0: Profiles (Active lifter Units, Theme, Form Demo Video, VBT & Symmetry, Accent swatches, Household roster)
+ *   - Tab 0: Profiles (Active lifter Units, Theme, VBT & Symmetry, Accent swatches, Workout Screen cards, Household roster)
  *   - Tab 1: AI Coach (Local Offline or BYOK OpenAI / Anthropic / Gemini / Ollama + Vosk info)
  *   - Tab 2: Network & TLS (Embedded :53013 HTTP, opt-in :53443 HTTPS + /api/tls/ca.crt)
  *   - Tab 3: Admin & System (Latest main release check, Boot & Motor Handoff, embedded Hardware Diagnostics & Motor Controls,
@@ -69,9 +73,15 @@ open class AppSettingsDialog : BaseSwonalDialog() {
     private var liveDiagStatusTv: TextView? = null
     private var liveSyncStatusTv: TextView? = null
     private var latestVersionTv: TextView? = null
+    private var liveOutdatedDaemonBanner: TextView? = null
     // Live value of the active profile's Auto-Complete Set timer row (Tab 0)
     private var liveAutoCompleteTimerTv: TextView? = null
     private var liveAutoAdjustTv: TextView? = null
+    // The Workout Screen card's Coach row (Tab 0): follows a coach saved while Settings is open
+    private var liveCoachRow: CoachRowSync? = null
+    // Live values of the active profile's Rest Timer and Default Rest rows (Tab 0)
+    private var liveRestTimerTv: TextView? = null
+    private var liveDefaultRestTv: TextView? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -126,6 +136,13 @@ open class AppSettingsDialog : BaseSwonalDialog() {
         observeLiveAdminTelemetry()
         parentFragmentManager.setFragmentResultListener(
             SafetyDisclaimerDialog.RESULT_KEY_SAFETY_DISMISSED,
+            viewLifecycleOwner
+        ) { _, _ ->
+            if (isAdded) dismissAllowingStateLoss()
+        }
+        parentFragmentManager.clearFragmentResult(UpdateDialog.RESULT_KEY_SAFETY_DISMISSED)
+        parentFragmentManager.setFragmentResultListener(
+            UpdateDialog.RESULT_KEY_SAFETY_DISMISSED,
             viewLifecycleOwner
         ) { _, _ ->
             if (isAdded) dismissAllowingStateLoss()
@@ -223,6 +240,8 @@ open class AppSettingsDialog : BaseSwonalDialog() {
                     repo.uiStateFlow.collect { st ->
                         updateLiveSyncCard(st)
                         updateLiveDiagCard(st)
+                        liveOutdatedDaemonBanner?.visibility =
+                            if (st.daemonExperimentalModesUnsupported) View.VISIBLE else View.GONE
                         liveAutoCompleteTimerTv?.let { tv ->
                             val label = AutoCompleteSetTimer.label(st.autoCompleteTimerSec)
                             if (tv.text.toString() != label) tv.text = label
@@ -232,8 +251,17 @@ open class AppSettingsDialog : BaseSwonalDialog() {
                             val label = autoAdjustLabel(st.autoAdjustWeights)
                             if (tv.text.toString() != label) tv.text = label
                         }
+                        liveRestTimerTv?.let { tv ->
+                            val label = RestTimerSettings.enabledLabel(st.restTimerPrefs.enabled)
+                            if (tv.text.toString() != label) tv.text = label
+                        }
+                        liveDefaultRestTv?.let { tv ->
+                            val label = RestTimerSettings.label(st.restTimerPrefs.defaultSec)
+                            if (tv.text.toString() != label) tv.text = label
+                        }
                         syncAccessoryRow(st)
                         syncWeekStartRow(st)
+                        liveCoachRow?.sync(st.coachConfigured)
                     }
                 }
             }
@@ -309,8 +337,12 @@ open class AppSettingsDialog : BaseSwonalDialog() {
         liveDiagStatusTv = null
         liveSyncStatusTv = null
         latestVersionTv = null
+        liveOutdatedDaemonBanner = null
         liveAutoCompleteTimerTv = null
         liveAutoAdjustTv = null
+        liveCoachRow = null
+        liveRestTimerTv = null
+        liveDefaultRestTv = null
         bodyContainer.removeAllViews()
         when (activeTab) {
             0 -> renderProfilesTab()
@@ -335,10 +367,10 @@ open class AppSettingsDialog : BaseSwonalDialog() {
         val prefsCard = createSurfaceCard()
         prefsCard.addView(makeCardHeading(
             "Personal Preferences — ${activeUser?.name ?: "Active Lifter"}",
-            "Units, theme, form demo video, default accessory, VBT/symmetry telemetry, auto-complete set timer, auto-adjust weights, and accent color"
+            "Units, theme, default accessory, VBT/symmetry telemetry, auto-complete set timer, rest timer, auto-adjust weights, and accent color"
         ))
 
-        // Toggle rows: Theme, Units, Form Demo Video, VBT & Symmetry
+        // Toggle rows: Theme, Units, VBT & Symmetry (Form Demo Video is in the Workout Screen card)
         var localDark = p.isDark
         var localUnit = ui.activeUnit
         var localDemoPip = ui.showDemoPip
@@ -385,14 +417,6 @@ open class AppSettingsDialog : BaseSwonalDialog() {
             }
         }
         prefsCard.addView(weekRow)
-
-        val (demoRow, demoValTv) = makeLargeToggleRow("Form Demo Video (PiP)", if (localDemoPip) "Shown" else "Hidden")
-        demoRow.setOnClickListener {
-            localDemoPip = !localDemoPip
-            demoValTv.text = if (localDemoPip) "Shown" else "Hidden"
-            repo.setShowDemoPip(localDemoPip)
-        }
-        prefsCard.addView(demoRow)
 
         // Used by routine items left on "Default" and by free lifts; bodyweight moves are unaffected.
         val accessories = com.swonal.kiosk.model.Accessories
@@ -444,6 +468,49 @@ open class AppSettingsDialog : BaseSwonalDialog() {
         prefsCard.addView(autoRow)
         prefsCard.addView(TextView(requireContext()).apply {
             text = "After at least 1 rep, logs the set automatically once you stop (handles back at rest) or turn the weight off. Tap ✕ on the countdown to cancel."
+            textSize = 12f
+            setTextColor(p.textMuted)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = -dp(4)
+                bottomMargin = dp(10)
+                marginStart = dp(4)
+                marginEnd = dp(4)
+            }
+        })
+        // Rest timer (per profile, On with 60 s by default): Off = no rest countdown after a logged set.
+        val (restRow, restValTv) = makeLargeToggleRow(
+            "Rest Timer",
+            RestTimerSettings.enabledLabel(ui.restTimerPrefs.enabled)
+        )
+        liveRestTimerTv = restValTv
+        restRow.setOnClickListener {
+            // Flips what is shown for the active lifter (the repository publishes the tap at once)
+            repo.setRestTimerEnabled(!repo.uiStateFlow.value.restTimerPrefs.enabled)
+            restValTv.text = RestTimerSettings.enabledLabel(repo.uiStateFlow.value.restTimerPrefs.enabled)
+        }
+        prefsCard.addView(restRow)
+        val (defRestRow, defRestValTv) = makeLargeToggleRow(
+            "Default Rest",
+            RestTimerSettings.label(ui.restTimerPrefs.defaultSec)
+        )
+        liveDefaultRestTv = defRestValTv
+        defRestRow.setOnClickListener {
+            // Safety: the picker would cover WEIGHT OFF (it also closes, with Settings, if weight engages while open).
+            if (repo.isWeightCurrentlyEngaged()) {
+                Toast.makeText(requireContext(), "Disengage weight before changing Default Rest", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val fm = parentFragmentManager
+            if (!fm.isStateSaved && fm.findFragmentByTag("default_rest") == null) {
+                DefaultRestDialog.newInstance(cardUserId).show(fm, "default_rest")
+            }
+        }
+        prefsCard.addView(defRestRow)
+        prefsCard.addView(TextView(requireContext()).apply {
+            text = "Rest Timer Off: no rest countdown after a logged set, in Free Lift or routines. Default Rest is the rest after a Free Lift set and for new blocks in this kiosk's routine builder. While the timer is On, a routine block's own rest still wins. In Work-In, the setting of the lifter who logged the set applies."
             textSize = 12f
             setTextColor(p.textMuted)
             layoutParams = LinearLayout.LayoutParams(
@@ -537,6 +604,62 @@ open class AppSettingsDialog : BaseSwonalDialog() {
         })
         prefsCard.addView(hexRow)
         bodyContainer.addView(prefsCard)
+
+        // 1b. Workout Screen Card: which optional cards this lifter sees (kiosk-local)
+        val screenCard = createSurfaceCard()
+        screenCard.addView(makeCardHeading(
+            "Workout Screen — ${activeUser?.name ?: "Active Lifter"}",
+            "Show, shrink or hide the optional cards. WEIGHT OFF, the cable bars, ±weight, rest timer, safety banners, Complete & Log Set and the modes always stay. Changes show once the weight is off."
+        ))
+        val (demoRow, demoValTv) = makeLargeToggleRow("Form Demo Video (PiP)", if (localDemoPip) "Shown" else "Hidden")
+        demoRow.setOnClickListener {
+            localDemoPip = !localDemoPip
+            demoValTv.text = if (localDemoPip) "Shown" else "Hidden"
+            repo.setShowDemoPip(localDemoPip)
+        }
+        screenCard.addView(demoRow)
+        val layoutValueViews = mutableMapOf<WorkoutCard, TextView>()
+        fun shownLayout(): WorkoutLayout =
+            cardUserId?.let { repo.uiStateFlow.value.workoutLayoutByUser[it] } ?: WorkoutLayout.DEFAULT
+        WorkoutCard.values().forEach { card ->
+            val (row, valueTv) = makeLargeToggleRow(card.title, card.label(shownLayout().modeOf(card)))
+            layoutValueViews[card] = valueTv
+            row.setOnClickListener {
+                val next = shownLayout().cycle(card)
+                repo.setWorkoutLayout(cardUserId, next)
+                valueTv.text = card.label(shownLayout().modeOf(card))
+            }
+            screenCard.addView(row)
+            if (card == WorkoutCard.COACH) {
+                // Without an AI coach the bar never shows: dim the row and say why, but keep it
+                // tappable and keep the stored choice, so it applies once a coach is set up. Kept
+                // live, since a save from the AI Coach tab or the embedded API can land meanwhile.
+                val coachNote = makeRowNote("Shown only when an AI coach is set up in the AI Coach tab.")
+                screenCard.addView(coachNote)
+                liveCoachRow = CoachRowSync { configured ->
+                    row.alpha = if (configured) 1f else 0.55f
+                    coachNote.visibility = if (configured) View.GONE else View.VISIBLE
+                }.also { it.sync(ui.coachConfigured) }
+            }
+            val note = when (card) {
+                WorkoutCard.VELOCITY ->
+                    "Symmetry and Velocity show only while VBT & Symmetry Telemetry is On. Hiding Velocity also hides its fatigue prompt to switch on Spotter."
+                WorkoutCard.AUDIO -> if (!ui.musicConfigured) {
+                    "Shown only when an audio provider is set up."
+                } else {
+                    "Speaker button: a top-bar button opens the volume and Voice while the weight is off; it closes on its own, on a tap elsewhere or when the weight comes on. Hidden: no volume control on screen."
+                }
+                else -> null
+            }
+            if (note != null) screenCard.addView(makeRowNote(note))
+        }
+        val (resetRow, _) = makeLargeToggleRow("Reset Workout Screen", "Default")
+        resetRow.setOnClickListener {
+            repo.setWorkoutLayout(cardUserId, WorkoutLayout.DEFAULT)
+            layoutValueViews.forEach { (card, tv) -> tv.text = card.label(shownLayout().modeOf(card)) }
+        }
+        screenCard.addView(resetRow)
+        bodyContainer.addView(screenCard)
 
         // 2. Household Lifters Card
         val rosterCard = createSurfaceCard()
@@ -645,6 +768,22 @@ open class AppSettingsDialog : BaseSwonalDialog() {
         }
         addCard.addView(addRow)
         bodyContainer.addView(addCard)
+    }
+
+    /** A muted note under a settings row. */
+    private fun makeRowNote(text: String): TextView = TextView(requireContext()).apply {
+        this.text = text
+        textSize = 12f
+        setTextColor(palette.textMuted)
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = -dp(4)
+            bottomMargin = dp(10)
+            marginStart = dp(4)
+            marginEnd = dp(4)
+        }
     }
 
     private fun makeLargeToggleRow(label: String, initialValue: String): Pair<LinearLayout, TextView> {
@@ -766,7 +905,7 @@ open class AppSettingsDialog : BaseSwonalDialog() {
             val baseUrl = baseUrlInput.text.toString().trim()
             viewLifecycleOwner.lifecycleScope.launch {
                 runCatching {
-                    repo.localAiCoach.setConfig(
+                    repo.updateCoachConfig(
                         provider = prov,
                         apiKey = key,
                         model = model,
@@ -784,6 +923,240 @@ open class AppSettingsDialog : BaseSwonalDialog() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52))
         })
         bodyContainer.addView(coachCard)
+
+        // Live Agent Call (Conduit / Hermes + Multi-Provider Roadmap) Card
+        val callCard = createSurfaceCard()
+        callCard.addView(makeCardHeading(
+            "Converse with Agent (Conduit / Hermes)",
+            "Open a live hands-free call during workouts. Starts with Hermes Gateway; OpenAI Live, Grok Live, Gemini Live & Claude share the pluggable transport."
+        ))
+
+        val backends = com.swonal.kiosk.agent.AgentBackendType.entries
+        var selectedBackend = com.swonal.kiosk.agent.AgentBackendType.HERMES
+        val backendRow = LinearLayout(requireContext()).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+        }
+        fun renderBackendPills() {
+            backendRow.removeAllViews()
+            backends.forEachIndexed { idx, b ->
+                val active = b == selectedBackend
+                val label = if (b.availableNow) b.displayName else "${b.displayName} (Soon)"
+                backendRow.addView(makePillButton(label, active = active) {
+                    if (!b.availableNow) {
+                        Toast.makeText(
+                            requireContext(),
+                            "${b.displayName}: ${b.roadmapNote} (coming next)",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@makePillButton
+                    }
+                    selectedBackend = b
+                    renderBackendPills()
+                }.apply {
+                    textSize = 11.5f
+                    alpha = if (b.availableNow) 1.0f else 0.55f
+                    minHeight = dp(48)
+                    layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                        if (idx < backends.lastIndex) marginEnd = dp(6)
+                    }
+                })
+            }
+        }
+        callCard.addView(backendRow)
+
+        val hermesUrlInput = makeInput("Hermes Gateway URL (e.g. http://10.0.0.10:9119)", "").apply {
+            textSize = 15f
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50)).apply {
+                bottomMargin = dp(10)
+            }
+        }
+        val hermesTokenInput = makeInput("Hermes Token or user:pass (e.g. admin:password)", "").apply {
+            textSize = 15f
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50)).apply {
+                bottomMargin = dp(10)
+            }
+        }
+        val hermesSessionInput = makeInput("Session ID (default: current)", "current").apply {
+            textSize = 15f
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50)).apply {
+                bottomMargin = dp(10)
+            }
+        }
+        callCard.addView(hermesUrlInput)
+        callCard.addView(hermesTokenInput)
+        callCard.addView(hermesSessionInput)
+
+        var ttsMode = com.swonal.kiosk.agent.StoredAgentCallConfig.TTS_MODE_HERMES_AUDIO
+        val ttsModeRow = LinearLayout(requireContext()).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        fun renderTtsPills() {
+            ttsModeRow.removeAllViews()
+            val opts = listOf(
+                com.swonal.kiosk.agent.StoredAgentCallConfig.TTS_MODE_HERMES_AUDIO to "Hermes Voice (/v1/audio/speech + Fallback)",
+                com.swonal.kiosk.agent.StoredAgentCallConfig.TTS_MODE_DEVICE_TTS to "On-Device Android TTS Only"
+            )
+            opts.forEachIndexed { idx, (wire, title) ->
+                val isSel = ttsMode == wire
+                ttsModeRow.addView(makePillButton(title, active = isSel) {
+                    ttsMode = wire
+                    renderTtsPills()
+                }.apply {
+                    textSize = 12f
+                    minHeight = dp(48)
+                    layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                        if (idx == 0) marginEnd = dp(8)
+                    }
+                })
+            }
+        }
+        callCard.addView(ttsModeRow)
+
+        val handsFreeCheck = CheckBox(requireContext()).apply {
+            text = "Hands-free continuous listening (auto-resumes mic after agent finishes speaking)"
+            textSize = 13.5f
+            setTextColor(p.textPrimary)
+            isChecked = true
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6)
+            }
+        }
+        val workoutCtxCheck = CheckBox(requireContext()).apply {
+            text = "Include live Tonal workout context (exercise, weight, mode, reps, VBT)"
+            textSize = 13.5f
+            setTextColor(p.textPrimary)
+            isChecked = true
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12)
+            }
+        }
+        callCard.addView(handsFreeCheck)
+        callCard.addView(workoutCtxCheck)
+
+        val callStatusTv = TextView(requireContext()).apply {
+            textSize = 13f
+            setTextColor(p.textMuted)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(10)
+            }
+        }
+        callCard.addView(callStatusTv)
+
+        viewLifecycleOwner.lifecycleScope.launch {
+            val cfg = runCatching { repo.agentCallConfigStore.getPublicConfig() }.getOrNull()
+            if (!isAdded) return@launch
+            if (cfg != null) {
+                selectedBackend = cfg.backend
+                hermesUrlInput.setText(cfg.hermesBaseUrl)
+                hermesSessionInput.setText(cfg.hermesSessionId)
+                if (cfg.hasToken && cfg.tokenHint != null) {
+                    hermesTokenInput.hint = "Hermes Auth Token (saved ${cfg.tokenHint})"
+                }
+                ttsMode = cfg.ttsMode
+                handsFreeCheck.isChecked = cfg.handsFree
+                workoutCtxCheck.isChecked = cfg.injectWorkoutContext
+            }
+            renderBackendPills()
+            renderTtsPills()
+        }
+
+        val callBtnRow = LinearLayout(requireContext()).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        suspend fun persistCallConfig(): Result<com.swonal.kiosk.agent.PublicAgentCallConfig> = runCatching {
+            repo.agentCallConfigStore.saveConfig(
+                backend = selectedBackend.wireId,
+                hermesBaseUrl = hermesUrlInput.text.toString().trim(),
+                hermesToken = hermesTokenInput.text.toString().trim().takeIf { it.isNotEmpty() },
+                hermesSessionId = hermesSessionInput.text.toString().trim().ifEmpty { "current" },
+                ttsMode = ttsMode,
+                handsFree = handsFreeCheck.isChecked,
+                injectWorkoutContext = workoutCtxCheck.isChecked
+            )
+        }
+
+        val testBtn = makePillButton("Test Hermes") {
+            viewLifecycleOwner.lifecycleScope.launch {
+                val saved = persistCallConfig()
+                saved.onFailure { err ->
+                    callStatusTv.visibility = View.VISIBLE
+                    callStatusTv.setTextColor(p.criticalText)
+                    callStatusTv.text = err.message ?: "Invalid URL"
+                }.onSuccess {
+                    hermesTokenInput.setText("")
+                    callStatusTv.visibility = View.VISIBLE
+                    callStatusTv.setTextColor(p.textMuted)
+                    callStatusTv.text = "Testing Hermes Gateway..."
+                    val resolved = repo.agentCallConfigStore.getResolvedConfig()
+                    val (ok, msg) = com.swonal.kiosk.agent.HermesConduitTransport(app.tlsConfig)
+                        .testConnection(resolved)
+                    if (!isAdded) return@launch
+                    callStatusTv.setTextColor(if (ok) p.successText else p.criticalText)
+                    callStatusTv.text = msg
+                }
+            }
+        }.apply {
+            textSize = 14f
+            layoutParams = LinearLayout.LayoutParams(0, dp(50), 1f).apply { marginEnd = dp(8) }
+        }
+        val saveCallBtn = makeAccentButton("Save Agent Call") {
+            viewLifecycleOwner.lifecycleScope.launch {
+                persistCallConfig().onSuccess {
+                    hermesTokenInput.setText("")
+                    callStatusTv.visibility = View.VISIBLE
+                    callStatusTv.setTextColor(p.successText)
+                    callStatusTv.text = "Saved (${selectedBackend.displayName})"
+                    Toast.makeText(requireContext(), "Agent Call settings saved", Toast.LENGTH_SHORT).show()
+                }.onFailure { err ->
+                    callStatusTv.visibility = View.VISIBLE
+                    callStatusTv.setTextColor(p.criticalText)
+                    callStatusTv.text = err.message ?: "Failed to save"
+                }
+            }
+        }.apply {
+            textSize = 14f
+            layoutParams = LinearLayout.LayoutParams(0, dp(50), 1f).apply { marginEnd = dp(8) }
+        }
+        val startCallBtn = makePillButton("Start Call", active = true) {
+            viewLifecycleOwner.lifecycleScope.launch {
+                persistCallConfig().onSuccess {
+                    hermesTokenInput.setText("")
+                    if (!isAdded || isStateSaved || parentFragmentManager.isStateSaved) return@launch
+                    val fm = parentFragmentManager
+                    val hostActivity = activity as? MainActivity
+                    dismiss()
+                    if (hostActivity != null) {
+                        hostActivity.openAgentCallDialog()
+                    } else if (!fm.isStateSaved && fm.findFragmentByTag("agent_call") == null) {
+                        AgentCallDialog().show(fm, "agent_call")
+                    }
+                }.onFailure { err ->
+                    callStatusTv.visibility = View.VISIBLE
+                    callStatusTv.setTextColor(p.criticalText)
+                    callStatusTv.text = err.message ?: "Enter a valid Hermes Gateway URL first"
+                }
+            }
+        }.apply {
+            textSize = 14f
+            layoutParams = LinearLayout.LayoutParams(0, dp(50), 1f)
+        }
+        callBtnRow.addView(testBtn)
+        callBtnRow.addView(saveCallBtn)
+        callBtnRow.addView(startCallBtn)
+        callCard.addView(callBtnRow)
+        bodyContainer.addView(callCard)
 
         val voiceInfoCard = createSurfaceCard()
         voiceInfoCard.addView(makeCardHeading("On-Device Offline Voice (Vosk)"))
@@ -1053,7 +1426,7 @@ open class AppSettingsDialog : BaseSwonalDialog() {
         renderVersionUpdateCard()
         renderScreenSleepCard()
         renderBootHandoffCard()
-        renderPreviewFeaturesCard()
+        renderExperimentalModesCard()
         renderEmbeddedHardwareDiagnosticsCard()
         renderEmbeddedCloudSyncCard()
         renderEmbeddedExerciseCatalogCard()
@@ -1086,44 +1459,89 @@ open class AppSettingsDialog : BaseSwonalDialog() {
         latestVersionTv = statusTv
         card.addView(statusTv)
 
-        var latestInfo: com.swonal.kiosk.net.AppUpdateInfo? = null
+        var latestInfo: com.swonal.kiosk.net.AppUpdateInfo? = AppUpdateManager.latestAvailableUpdate
         lateinit var checkBtn: TextView
+
+        fun openUpdateDialog(info: com.swonal.kiosk.net.AppUpdateInfo) {
+            if (!isAdded) return
+            if (repo.isWeightCurrentlyEngaged()) {
+                Toast.makeText(
+                    requireContext(),
+                    "Disengage weight before installing updates",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
+            if (AppUpdateManager.isUpdateInProgress.get()) {
+                Toast.makeText(
+                    requireContext(),
+                    "An update is already installing",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return
+            }
+            val fm = parentFragmentManager
+            if (fm.isStateSaved) {
+                Toast.makeText(
+                    requireContext(),
+                    "Please try again in a moment",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return
+            }
+            val existing = fm.findFragmentByTag("app_update")
+            if (existing != null) {
+                runCatching { fm.beginTransaction().remove(existing).commitNowAllowingStateLoss() }
+            }
+            UpdateDialog.newInstance(info).show(fm, "app_update")
+        }
+
+        fun applyAvailableUi(info: com.swonal.kiosk.net.AppUpdateInfo) {
+            latestInfo = info
+            statusTv.text = "Installed:      v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})\nLatest on main: v${info.versionName} (UPDATE AVAILABLE — tap to install)"
+            statusTv.isClickable = true
+            statusTv.setOnClickListener { openUpdateDialog(info) }
+            checkBtn.text = "Install Update v${info.versionName}"
+            checkBtn.background = p.accentMutedDrawable(d, 14f, 1.2f, interactive = true)
+            checkBtn.setTextColor(p.accentInk)
+        }
+
         fun runVersionCheck(openIfAvailable: Boolean) {
-            statusTv.text = "Installed:      v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})\nLatest on main: Checking..."
+            if (latestInfo == null) {
+                statusTv.text = "Installed:      v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})\nLatest on main: Checking..."
+            }
             viewLifecycleOwner.lifecycleScope.launch {
                 val res = AppUpdateManager.checkForUpdate()
                 if (!isAdded) return@launch
                 when (res) {
                     is UpdateCheckResult.UpdateAvailable -> {
-                        latestInfo = res.info
-                        statusTv.text = "Installed:      v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})\nLatest on main: v${res.info.versionName} (UPDATE AVAILABLE)"
-                        checkBtn.text = "Install Update v${res.info.versionName}"
+                        applyAvailableUi(res.info)
                         if (openIfAvailable) {
-                            val fm = parentFragmentManager
-                            if (!fm.isStateSaved && fm.findFragmentByTag("app_update") == null) {
-                                UpdateDialog.newInstance(res.info).show(fm, "app_update")
-                            }
+                            openUpdateDialog(res.info)
                         }
                     }
                     is UpdateCheckResult.UpToDate -> {
                         latestInfo = null
+                        statusTv.isClickable = false
+                        statusTv.setOnClickListener(null)
                         statusTv.text = "Installed:      v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})\nLatest on main: v${res.currentVersion} (Up to date)"
                         checkBtn.text = "Check for Updates"
+                        checkBtn.background = p.elevatedPillDrawable(d, 14f, interactive = true)
+                        checkBtn.setTextColor(p.textPrimary)
                     }
                     is UpdateCheckResult.Error -> {
-                        statusTv.text = "Installed:      v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})\nLatest on main: ${res.message}"
+                        if (latestInfo == null) {
+                            statusTv.text = "Installed:      v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})\nLatest on main: ${res.message}"
+                        }
                     }
                 }
             }
         }
 
         checkBtn = makePillButton("Check for Updates") {
-            val info = latestInfo
+            val info = latestInfo ?: AppUpdateManager.latestAvailableUpdate
             if (info != null) {
-                val fm = parentFragmentManager
-                if (!fm.isStateSaved && fm.findFragmentByTag("app_update") == null) {
-                    UpdateDialog.newInstance(info).show(fm, "app_update")
-                }
+                openUpdateDialog(info)
             } else {
                 runVersionCheck(openIfAvailable = true)
             }
@@ -1131,6 +1549,7 @@ open class AppSettingsDialog : BaseSwonalDialog() {
             textSize = 14.5f
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
         }
+        latestInfo?.let { applyAvailableUi(it) }
         card.addView(checkBtn)
         bodyContainer.addView(card)
 
@@ -1139,13 +1558,85 @@ open class AppSettingsDialog : BaseSwonalDialog() {
     }
 
     private fun renderScreenSleepCard() {
+        val p = palette
+        val d = resources.displayMetrics.density
         val card = createSurfaceCard()
         card.addView(makeCardHeading(
             "Display & Screen Sleep",
-            "Blank the screen after a period of inactivity. A 30-second countdown appears first — " +
+            "Adjust screen brightness and blank the screen after a period of inactivity. A 30-second countdown appears first — " +
                 "tap anywhere to stay awake. Tap the dark screen to wake it. " +
                 "Never sleeps while weight is engaged or a rest timer is running."
         ))
+
+        // Screen Brightness slider (5%..100%)
+        val initialPct = app.prefs.screenBrightnessPct
+        val brightnessBox = LinearLayout(requireContext()).apply {
+            orientation = LinearLayout.VERTICAL
+            background = p.elevatedPillDrawable(d, 14f)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+        }
+        val brightnessHeader = LinearLayout(requireContext()).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        brightnessHeader.addView(TextView(requireContext()).apply {
+            text = "Screen brightness"
+            textSize = 15f
+            typeface = SwonalFonts.interBold(requireContext())
+            setTextColor(p.textPrimary)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val brightnessValueTv = TextView(requireContext()).apply {
+            text = "$initialPct%"
+            textSize = 14f
+            typeface = SwonalFonts.monoBold(requireContext())
+            setTextColor(p.accentInk)
+        }
+        brightnessHeader.addView(brightnessValueTv)
+        brightnessBox.addView(brightnessHeader)
+
+        val minPct = com.swonal.kiosk.util.ScreenBrightnessControl.MIN_PERCENT
+        val maxPct = com.swonal.kiosk.util.ScreenBrightnessControl.MAX_PERCENT
+        val seekBar = android.widget.SeekBar(requireContext()).apply {
+            max = maxPct - minPct
+            progress = (initialPct - minPct).coerceIn(0, maxPct - minPct)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(48)
+            )
+            progressTintList = android.content.res.ColorStateList.valueOf(p.accentPrimary)
+            thumbTintList = android.content.res.ColorStateList.valueOf(p.accentPrimary)
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                    val pct = com.swonal.kiosk.util.ScreenBrightnessControl.clampPercent(progress + minPct)
+                    brightnessValueTv.text = "$pct%"
+                    if (fromUser) {
+                        app.prefs.screenBrightnessPct = pct
+                        com.swonal.kiosk.util.ScreenBrightnessControl.applyToWindow(activity?.window, pct)
+                        com.swonal.kiosk.util.ScreenBrightnessControl.applyToWindow(dialog?.window, pct)
+                    }
+                }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar?) = Unit
+                override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {
+                    val pct = com.swonal.kiosk.util.ScreenBrightnessControl.clampPercent((sb?.progress ?: 0) + minPct)
+                    app.prefs.screenBrightnessPct = pct
+                    viewLifecycleOwner.lifecycleScope.launch {
+                        com.swonal.kiosk.util.ScreenBrightnessControl.persistSystemBrightness(pct)
+                    }
+                }
+            })
+        }
+        brightnessBox.addView(seekBar)
+        card.addView(brightnessBox)
+
         var minutes = app.prefs.screenSleepTimeoutMinutes
         val (row, valueTv) = makeLargeToggleRow(
             "Sleep screen after inactivity",
@@ -1157,6 +1648,179 @@ open class AppSettingsDialog : BaseSwonalDialog() {
             valueTv.text = ScreenSleepPolicy.label(minutes)
         }
         card.addView(row)
+
+        fun onOff(value: Boolean) = if (value) "On" else "Off"
+        var backlightOff = app.prefs.screenSleepBacklightOff
+        val (offRow, offValueTv) = makeLargeToggleRow("Turn the screen fully off while sleeping", onOff(backlightOff))
+        offRow.setOnClickListener {
+            backlightOff = !backlightOff
+            app.prefs.screenSleepBacklightOff = backlightOff
+            offValueTv.text = onOff(backlightOff)
+        }
+        card.addView(offRow)
+        card.addView(TextView(requireContext()).apply {
+            text = "Needs root. On: Sleep switches the backlight off completely, so the screen is fully black " +
+                "(Android otherwise stops at its lowest brightness, which still glows). Tap the screen to wake it as before. " +
+                "Off, or without root: the screen dims to its lowest brightness. Applies to the inactivity timeout " +
+                "and to Quick Preferences → Sleep."
+            textSize = 13f
+            setTextColor(palette.textMuted)
+            setLineSpacing(dpf(3f), 1f)
+        })
+        bodyContainer.addView(card)
+    }
+
+    private fun renderExperimentalModesCard() {
+        val p = palette
+        val d = resources.displayMetrics.density
+        val card = createSurfaceCard()
+        card.addView(makeCardHeading(
+            "Experimental Resistance Modes",
+            "Opt in to unexposed Tonal V1 firmware ROM curve modes (0x0013 flags 1-3, 5-8). Off by default."
+        ))
+
+        // Prominent EXPERIMENTAL warning callout
+        val warningBg = android.graphics.drawable.GradientDrawable().apply {
+            setColor(ColorMath.withAlpha(0xFFF59E0B.toInt(), if (p.isDark) 0.14f else 0.12f))
+            cornerRadius = 14f * d
+            setStroke(dp(1), ColorMath.withAlpha(0xFFF59E0B.toInt(), 0.65f))
+        }
+        val warningBox = LinearLayout(requireContext()).apply {
+            orientation = LinearLayout.VERTICAL
+            background = warningBg
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+        }
+        warningBox.addView(TextView(requireContext()).apply {
+            text = "EXPERIMENTAL — UNVERIFIED FIRMWARE MODES"
+            textSize = 12f
+            typeface = SwonalFonts.interExtraBold(requireContext())
+            setTextColor(if (p.isDark) 0xFFFBBF24.toInt() else 0xFFB45309.toInt())
+        })
+        warningBox.addView(TextView(requireContext()).apply {
+            text = "Enables 7 additional Tonal V1 motor-controller ROM curves not exposed by the stock app " +
+                "(Bell + Eccentric, Reverse Chains + Eccentric, Chains + Eccentric, Quadratic + Eccentric, " +
+                "Perturbation, Reverse Chains, and Eccentric Reduction). These curves are unverified in swolectl " +
+                "and may produce unexpected cable feel. Always test at low weight (5–15 lb) first."
+            textSize = 12.5f
+            setTextColor(p.textPrimary)
+            setLineSpacing(dpf(2f), 1f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) }
+        })
+        card.addView(warningBox)
+
+        val outdatedBanner = TextView(requireContext()).apply {
+            text = "Motor daemon (tonal-daemon) update required: the running daemon on this Tonal does not yet support experimental resistance profiles. Install the latest App Update above (which now syncs tonal-daemon) or run ./scripts/install-device.sh --sync."
+            textSize = 13f
+            setTextColor(p.criticalText)
+            setLineSpacing(dpf(2f), 1f)
+            background = p.criticalBannerDrawable(d, 12f, interactive = false)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            visibility = if (repo.uiStateFlow.value.daemonExperimentalModesUnsupported) View.VISIBLE else View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+        }
+        liveOutdatedDaemonBanner = outdatedBanner
+        card.addView(outdatedBanner)
+
+        fun statusText(enabled: Boolean) = if (enabled) "Enabled (Opted In)" else "Disabled"
+        var enabled = app.prefs.experimentalModesEnabled
+        val (toggleRow, valueTv) = makeLargeToggleRow(
+            "Enable experimental firmware modes",
+            statusText(enabled)
+        )
+        toggleRow.setOnClickListener {
+            if (!enabled) {
+                if (repo.isWeightCurrentlyEngaged()) {
+                    Toast.makeText(
+                        requireContext(),
+                        "Disengage weight before enabling experimental resistance modes",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@setOnClickListener
+                }
+                val confirmDialog = android.app.AlertDialog.Builder(requireContext())
+                    .setTitle("Enable Experimental Resistance Modes?")
+                    .setMessage(
+                        "You are opting into 7 unverified Tonal V1 firmware ROM curve modes:\n\n" +
+                            "• Bell + Eccentric\n" +
+                            "• Reverse Chains + Eccentric\n" +
+                            "• Chains + Eccentric\n" +
+                            "• Quadratic + Eccentric\n" +
+                            "• Perturbation\n" +
+                            "• Reverse Chains\n" +
+                            "• Eccentric Reduction\n\n" +
+                            "These modes are not exposed by the stock Tonal app and lack established safety bounds in swolectl. " +
+                            "Peak load remains capped at your configured maximum weight and modifier is limited to 60%, " +
+                            "but resistance feel may be abrupt or unexpected. Always start at low weight (5–15 lb)."
+                    )
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("I Understand — Enable") { _, _ ->
+                        if (repo.setExperimentalModesEnabled(true)) {
+                            enabled = true
+                            valueTv.text = statusText(true)
+                            Toast.makeText(
+                                requireContext(),
+                                "Experimental resistance modes enabled",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                    .create()
+
+                // Safety invariant: observe BOTH telemetry streams while confirmation is open;
+                // if weight engages, dismiss BOTH the confirmation and parent AppSettingsDialog
+                // so the main WEIGHT OFF dial is immediately unobstructed.
+                val safetyWatchJob = viewLifecycleOwner.lifecycleScope.launch {
+                    fun unwindForSafety() {
+                        if (confirmDialog.isShowing) confirmDialog.dismiss()
+                        if (isAdded) dismissAllowingStateLoss()
+                    }
+                    launch {
+                        repo.telemetryFlow.collect { frame ->
+                            if (frame.weightEnabled) unwindForSafety()
+                        }
+                    }
+                    launch {
+                        repo.localDaemon.localTelemetry.collect { frame ->
+                            if (frame.weightEnabled) unwindForSafety()
+                        }
+                    }
+                }
+                confirmDialog.setOnDismissListener { safetyWatchJob.cancel() }
+                if (repo.isWeightCurrentlyEngaged()) {
+                    safetyWatchJob.cancel()
+                    if (isAdded) dismissAllowingStateLoss()
+                    return@setOnClickListener
+                }
+                confirmDialog.show()
+            } else {
+                if (!repo.setExperimentalModesEnabled(false)) {
+                    Toast.makeText(
+                        requireContext(),
+                        "Unlock Swonal before changing experimental modes",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@setOnClickListener
+                }
+                enabled = false
+                valueTv.text = statusText(false)
+                Toast.makeText(
+                    requireContext(),
+                    "Experimental resistance modes disabled",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        card.addView(toggleRow)
         bodyContainer.addView(card)
     }
 
@@ -1181,6 +1845,66 @@ open class AppSettingsDialog : BaseSwonalDialog() {
                 ).apply { bottomMargin = dp(14) }
             })
         }
+
+        var stockDisabled = com.swonal.kiosk.util.StockTonalControl.isStockTonalDisabled(
+            requireContext(),
+            app.prefs.stockTonalDisabled
+        )
+        var stockBusy = false
+        fun stockLabel(disabled: Boolean) = if (disabled) "Disabled" else "Enabled"
+        val (stockRow, stockValueTv) = makeLargeToggleRow(
+            "Disable Stock Tonal (System)",
+            stockLabel(stockDisabled)
+        )
+        stockRow.setOnClickListener {
+            if (stockBusy) return@setOnClickListener
+            if (repo.uiStateFlow.value.authRequired) {
+                Toast.makeText(requireContext(), "Unlock Swonal before changing Stock Tonal state", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (repo.isWeightCurrentlyEngaged()) {
+                Toast.makeText(requireContext(), "Disengage weight before changing Stock Tonal state", Toast.LENGTH_LONG).show()
+                return@setOnClickListener
+            }
+            val nextDisabled = !stockDisabled
+            stockBusy = true
+            stockValueTv.text = if (nextDisabled) "Disabling..." else "Enabling..."
+            viewLifecycleOwner.lifecycleScope.launch {
+                try {
+                    val result = com.swonal.kiosk.util.StockTonalControl.applyDisabled(nextDisabled)
+                    if (!isAdded) return@launch
+                    if (result.exitCode == 0) {
+                        stockDisabled = nextDisabled
+                        app.prefs.stockTonalDisabled = nextDisabled
+                        stockValueTv.text = stockLabel(nextDisabled)
+                        Toast.makeText(
+                            requireContext(),
+                            if (nextDisabled) {
+                                "Stock Tonal disabled system-wide (persists across reboots)"
+                            } else {
+                                "Stock Tonal re-enabled"
+                            },
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } else {
+                        stockValueTv.text = stockLabel(stockDisabled)
+                        val detail = result.stderr.ifBlank { result.stdout }.trim().take(120)
+                        Toast.makeText(
+                            requireContext(),
+                            if (detail.isNotEmpty()) "Root command failed: $detail" else "Root command failed — grant Superuser access first",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                } finally {
+                    stockBusy = false
+                }
+            }
+        }
+        card.addView(stockRow)
+        addDescription(
+            "Immediately runs `pm disable` / `pm enable` as root on Stock Tonal (machineclient2, launcher, and mcb.service). " +
+                "Persists across reboots and hides the Stock Tonal UI shortcut while disabled."
+        )
 
         var takeOver = app.prefs.takeOverMotorOnBoot
         val (motorRow, motorValueTv) = makeLargeToggleRow("Take over motor on boot", onOff(takeOver))
@@ -1225,20 +1949,117 @@ open class AppSettingsDialog : BaseSwonalDialog() {
             textSize = 13f
             typeface = SwonalFonts.monoBold(requireContext())
             setTextColor(p.textPrimary)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
         })
-        bodyContainer.addView(card)
-    }
 
-    private fun renderPreviewFeaturesCard() {
-        val card = createSurfaceCard()
-        card.addView(makeCardHeading("Preview Features", "Unfinished screens, on this kiosk only."))
-        fun onOff(value: Boolean) = if (value) "On" else "Off"
-        val (row, valueTv) = makeLargeToggleRow("Try new History", onOff(app.prefs.tryNewHistory))
-        row.setOnClickListener {
-            app.prefs.tryNewHistory = !app.prefs.tryNewHistory
-            valueTv.text = onOff(app.prefs.tryNewHistory)
+        card.addView(makeDivider())
+        card.addView(makeSectionLabel("Superuser (Magisk) Access"))
+        val d = resources.displayMetrics.density
+        val rootStatusTv = TextView(requireContext()).apply {
+            text = "Superuser (Magisk): Checking..."
+            textSize = 13f
+            typeface = SwonalFonts.monoBold(requireContext())
+            setTextColor(p.textMuted)
+            background = p.elevatedPillDrawable(d, 12f, interactive = false)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
         }
-        card.addView(row)
+        card.addView(rootStatusTv)
+
+        fun renderRootStatus(status: com.swonal.kiosk.util.RootShell.RootAccessStatus) {
+            rootStatusTv.text = "Superuser (Magisk): ${status.summaryLabel}"
+            rootStatusTv.setTextColor(
+                if (status.isGranted) p.accentInk else p.criticalText
+            )
+        }
+
+        val rootBtnRow = LinearLayout(requireContext()).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        lateinit var requestRootBtn: TextView
+        requestRootBtn = makePillButton("Request / Test Superuser") {
+            if (repo.isWeightCurrentlyEngaged()) {
+                Toast.makeText(
+                    requireContext(),
+                    "Disengage weight before requesting Superuser",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return@makePillButton
+            }
+            requestRootBtn.isEnabled = false
+            requestRootBtn.text = "Requesting root..."
+            rootStatusTv.text = "Superuser (Magisk): Requesting via su (approve prompt if shown)..."
+            rootStatusTv.setTextColor(p.textMuted)
+            viewLifecycleOwner.lifecycleScope.launch {
+                val status = com.swonal.kiosk.util.RootShell.checkRootAccess(timeoutMs = 15_000L)
+                if (!isAdded) return@launch
+                requestRootBtn.isEnabled = true
+                requestRootBtn.text = "Request / Test Superuser"
+                renderRootStatus(status)
+                val toastMsg = when (status.state) {
+                    com.swonal.kiosk.util.RootShell.RootAccessState.GRANTED ->
+                        "Superuser access granted (uid=0)"
+                    com.swonal.kiosk.util.RootShell.RootAccessState.DENIED ->
+                        "Superuser denied — open Magisk Manager → Superuser and enable Swonal Kiosk"
+                    com.swonal.kiosk.util.RootShell.RootAccessState.TIMED_OUT ->
+                        "Superuser request timed out — check Magisk Manager"
+                    com.swonal.kiosk.util.RootShell.RootAccessState.UNAVAILABLE ->
+                        "su binary not found — is Magisk installed?"
+                }
+                Toast.makeText(requireContext(), toastMsg, Toast.LENGTH_LONG).show()
+            }
+        }.apply {
+            textSize = 14f
+            layoutParams = LinearLayout.LayoutParams(0, dp(48), 1.2f).apply { marginEnd = dp(8) }
+        }
+        rootBtnRow.addView(requestRootBtn)
+
+        rootBtnRow.addView(makePillButton("Open Magisk Manager") {
+            if (repo.isWeightCurrentlyEngaged()) {
+                Toast.makeText(
+                    requireContext(),
+                    "Disengage weight before opening Magisk Manager",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return@makePillButton
+            }
+            val launchIntent = requireContext().packageManager.getLaunchIntentForPackage("com.topjohnwu.magisk")
+            if (launchIntent != null) {
+                launchIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(launchIntent)
+            } else {
+                Toast.makeText(requireContext(), "Magisk Manager is not installed", Toast.LENGTH_LONG).show()
+            }
+        }.apply {
+            textSize = 14f
+            layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f)
+        })
+        card.addView(rootBtnRow)
+        addDescription(
+            "Triggers a Magisk Superuser grant prompt if Swonal Kiosk has no saved policy yet. " +
+                "If root was previously denied, Magisk won't re-prompt automatically — tap Open Magisk Manager → Superuser and toggle Swonal Kiosk on."
+        )
+
+        if (repo.isWeightCurrentlyEngaged()) {
+            rootStatusTv.text = "Superuser (Magisk): Not checked while weight is engaged"
+            rootStatusTv.setTextColor(p.textMuted)
+        } else {
+            viewLifecycleOwner.lifecycleScope.launch {
+                val status = com.swonal.kiosk.util.RootShell.checkRootAccess(timeoutMs = 3_000L)
+                if (!isAdded) return@launch
+                renderRootStatus(status)
+            }
+        }
         bodyContainer.addView(card)
     }
 
@@ -1842,7 +2663,7 @@ open class AppSettingsDialog : BaseSwonalDialog() {
         card.addView(noteInput)
 
         val includeLogsCheck = CheckBox(requireContext()).apply {
-            text = "Attach sanitized diagnostic logs (IPs, tokens, emails & profile names stripped)"
+            text = "Attach anonymized diagnostic logs (app logcat, daemon log, root & boot status — IPs, tokens, emails & profile names stripped)"
             isChecked = true
             textSize = 14f
             setTextColor(p.textPrimary)
@@ -1900,14 +2721,20 @@ open class AppSettingsDialog : BaseSwonalDialog() {
             statusText.text = "Collecting & scrubbing diagnostic logs..."
 
             val t = repo.telemetryFlow.value
+            val latestUi = repo.uiStateFlow.value
             val ctx = BugReportContext(
                 userNote = noteInput.text.toString(),
                 includeLogs = includeLogsCheck.isChecked,
-                syncModeLabel = ui.syncMode.label,
-                daemonConnected = ui.daemonConnected,
+                syncModeLabel = latestUi.syncMode.label,
+                daemonConnected = latestUi.daemonConnected,
                 daemonState = "${t.mode}/${t.profileMode}, weightOn=${t.weightEnabled}",
-                pendingSyncCount = ui.pendingSyncCount,
-                redactNames = ui.users.map { it.name }
+                pendingSyncCount = latestUi.pendingSyncCount,
+                redactNames = latestUi.users.map { it.name },
+                localDaemonUrl = latestUi.localDaemonUrl,
+                localDaemonConnected = repo.localDaemon.connected.value,
+                lastBootMotorOutcome = prefs.lastBootMotorOutcome?.wireValue,
+                lastBootDaemonPresence = prefs.lastBootDaemonPresence?.wireValue,
+                takeOverMotorOnBoot = prefs.takeOverMotorOnBoot
             )
 
             viewLifecycleOwner.lifecycleScope.launch {
@@ -1981,5 +2808,20 @@ open class AppSettingsDialog : BaseSwonalDialog() {
         fun newInstance(initialTab: Int = 0): AppSettingsDialog = AppSettingsDialog().apply {
             arguments = Bundle().apply { putInt(ARG_INITIAL_TAB, initialTab) }
         }
+    }
+}
+
+/**
+ * Keeps the Workout Screen card's Coach row (its dimming and note) in step with whether an AI
+ * coach is set up while Settings stays open. [show] runs once with the first value, then only when
+ * it changes.
+ */
+internal class CoachRowSync(private val show: (configured: Boolean) -> Unit) {
+    private var shown: Boolean? = null
+
+    fun sync(configured: Boolean) {
+        if (configured == shown) return
+        shown = configured
+        show(configured)
     }
 }

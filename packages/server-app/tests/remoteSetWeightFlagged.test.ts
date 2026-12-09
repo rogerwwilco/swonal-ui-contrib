@@ -362,7 +362,7 @@ describe('remote set_weight forwarded to the daemon', () => {
       rotationWeightHold.sentRotation(
         { type: 'set_weight', weight_lb: 100, profile: 'standard', require_disengaged: true },
         Date.now(),
-        { userId: state.activeUserId ?? null, sessionId: state.activeSessionId ?? null }
+        { userId: state.activeUserId, sessionId: state.activeSessionId, partnerUserIds: state.partnerUserIds }
       );
       daemonSocket!.send(
         JSON.stringify({ type: 'error', code: 'ENGAGED', command: 'set_weight', message: 'Refused: weight is engaged' })

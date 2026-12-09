@@ -1,3 +1,5 @@
+import { WorkInControl } from './WorkInControl';
+import { ProfileSwitcher } from './ProfileSwitcher';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { KioskCableBar } from './KioskCableBar';
@@ -93,6 +95,7 @@ import {
   CoachSuggestedAction,
   DynamicMode,
   Exercise,
+  EXPERIMENTAL_DYNAMIC_MODES,
   HomeAssistantBusStatus,
 } from '../types';
 import { soundEngine } from '../utils/soundEngine';
@@ -147,6 +150,7 @@ export const KioskView: React.FC<{ swonal: SwonalHookReturn }> = ({ swonal }) =>
     telemetry,
     daemonConnected,
     wsConnected,
+    experimentalModesEnabled,
     safetyEvent,
     clearSafetyEvent,
     lastPrBanner,
@@ -962,11 +966,6 @@ export const KioskView: React.FC<{ swonal: SwonalHookReturn }> = ({ swonal }) =>
     }
   };
 
-  const partnerUser = useMemo(() => {
-    if (!activeUser || users.length < 2) return null;
-    return users.find((u) => u.id !== activeUser.id) ?? null;
-  }, [users, activeUser]);
-
   const isLightTheme =
     activeUser?.themeMode === 'light' ||
     (activeUser?.themeMode === 'system' &&
@@ -1120,68 +1119,21 @@ export const KioskView: React.FC<{ swonal: SwonalHookReturn }> = ({ swonal }) =>
       <header className="relative surface-card rounded-3xl px-6 py-4 flex items-center justify-between gap-4 z-30">
         {/* Household Profile Quick Switcher */}
         <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2">
-            {users.map((u) => {
-              const isActive = u.id === activeUser?.id;
-              return (
-                <button
-                  key={u.id}
-                  type="button"
-                  onClick={() => void switchUser(u.id)}
-                  className={`flex items-center gap-2.5 px-4 py-2.5 rounded-2xl transition font-bold ${
-                    isActive
-                      ? 'ring-2 shadow-lg'
-                      : 'opacity-70 hover:opacity-100 elevated-pill'
-                  }`}
-                  style={
-                    isActive
-                      ? {
-                          backgroundColor: 'var(--accent-muted)',
-                          borderColor: u.accentColor,
-                          boxShadow: `0 0 20px var(--accent-glow)`,
-                        }
-                      : undefined
-                  }
-                >
-                  <span
-                    className="w-9 h-9 rounded-full flex items-center justify-center text-sm font-black"
-                    style={{
-                      backgroundColor: u.accentColor,
-                      color: getContrastTextColor(u.accentColor),
-                    }}
-                  >
-                    {u.name.slice(0, 1).toUpperCase()}
-                  </span>
-                  <span className="text-base">{u.name}</span>
-                </button>
-              );
-            })}
-          </div>
+          <ProfileSwitcher
+            users={users}
+            activeUserId={activeUser?.id}
+            onSelect={switchUser}
+            weightEnabled={telemetry.weight_enabled}
+          />
 
-          {/* Partner Work-In Mode Toggle */}
-          {users.length >= 2 && (
-            <button
-              type="button"
-              onClick={() => togglePartnerMode(!sessionState.partnerModeEnabled)}
-              className="flex items-center gap-2 px-4 py-3 rounded-2xl text-sm font-extrabold transition elevated-pill"
-              style={
-                sessionState.partnerModeEnabled
-                  ? {
-                      backgroundColor: 'var(--accent-primary)',
-                      color: accentTextColor,
-                      boxShadow: '0 0 18px var(--accent-glow)',
-                    }
-                  : undefined
-              }
-            >
-              <Users size={18} />
-              <span>
-                {sessionState.partnerModeEnabled && partnerUser
-                  ? `Work In: ${activeUser?.name} ⇄ ${partnerUser.name}`
-                  : 'Work In'}
-              </span>
-            </button>
-          )}
+          <WorkInControl
+            users={users}
+            activeUser={activeUser}
+            sessionState={sessionState}
+            weightEnabled={telemetry.weight_enabled}
+            accentTextColor={accentTextColor}
+            onChange={togglePartnerMode}
+          />
         </div>
 
         {/* Right Utility Controls (Consolidated Quick-Settings Popover + AirPods Voice + Phone + Hardware + Original Tonal) */}
@@ -2379,6 +2331,40 @@ export const KioskView: React.FC<{ swonal: SwonalHookReturn }> = ({ swonal }) =>
               );
             })}
           </div>
+
+          {experimentalModesEnabled && (
+            <div className="flex items-center gap-2 overflow-x-auto pb-1">
+              <span className="shrink-0 px-2 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider bg-amber-500/20 text-amber-400 border border-amber-500/40">
+                EXP
+              </span>
+              {EXPERIMENTAL_DYNAMIC_MODES.map((m) => {
+                const active = telemetry.profile_mode === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    title={m.description}
+                    onClick={() => setWeight(telemetry.target_weight_lb, m.id, m.defaultPct)}
+                    className={`shrink-0 py-2.5 px-3.5 rounded-xl font-extrabold text-xs transition ${
+                      active ? '' : 'elevated-pill opacity-85 hover:opacity-100 border border-amber-500/30'
+                    }`}
+                    style={
+                      active
+                        ? {
+                            backgroundColor: 'var(--accent-primary)',
+                            color: accentTextColor,
+                            boxShadow: '0 0 14px var(--accent-glow)',
+                          }
+                        : undefined
+                    }
+                  >
+                    {m.label}
+                    {active && telemetry.modifier_pct > 0 ? ` (+${telemetry.modifier_pct}%)` : ''}
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           {/* Voice Coach (Shown only when an AI provider is configured in Settings) */}
           <div className="grid grid-cols-2 gap-4">

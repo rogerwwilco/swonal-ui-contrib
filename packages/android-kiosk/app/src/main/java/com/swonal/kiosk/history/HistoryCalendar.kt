@@ -15,7 +15,16 @@ import java.util.TimeZone
  */
 object HistoryCalendar {
 
-    enum class PeriodKind { WEEK, MONTH, YEAR }
+    /**
+     * Calendar periods (week, month, year) and rolling windows of whole local days. A rolling
+     * window is [rollingDays] days ending on a given day (the current one ends today), and steps by
+     * its own length: Nov 30 – Dec 6, then Nov 23 – 29.
+     */
+    enum class PeriodKind(val rollingDays: Int = 0) {
+        WEEK, MONTH, YEAR, LAST_7_DAYS(7), LAST_30_DAYS(30);
+
+        val isRolling: Boolean get() = rollingDays > 0
+    }
 
     /** A local period as the half-open range [startMs, endMs). */
     data class Period(val kind: PeriodKind, val startMs: Long, val endMs: Long) {
@@ -83,6 +92,10 @@ object HistoryCalendar {
 
     fun startOfDay(epochMs: Long, tz: TimeZone): Long = cal(tz, epochMs).toStartOfDay().timeInMillis
 
+    /** Local midnight at the start of the day after [epochMs]'s (01:00 where DST skips that midnight). */
+    fun startOfNextDay(epochMs: Long, tz: TimeZone): Long =
+        startOfDay(cal(tz, startOfDay(epochMs, tz)).apply { add(Calendar.DAY_OF_MONTH, 1) }.timeInMillis, tz)
+
     fun startOfWeek(epochMs: Long, tz: TimeZone, weekStart: Int): Long {
         val c = cal(tz, epochMs).toStartOfDay()
         // Calendar.add keeps local wall time, so a week that crosses a DST change still starts at midnight.
@@ -96,12 +109,18 @@ object HistoryCalendar {
     fun startOfYear(epochMs: Long, tz: TimeZone): Long =
         cal(tz, epochMs).apply { set(Calendar.DAY_OF_YEAR, 1) }.toStartOfDay().timeInMillis
 
-    /** The week, month or year that contains [epochMs]. */
+    /**
+     * The week, month or year that contains [epochMs]; for a rolling kind, the window whose last
+     * day is [epochMs]'s local day (so with now: today and the days before it).
+     */
     fun periodContaining(kind: PeriodKind, epochMs: Long, tz: TimeZone, weekStart: Int): Period {
         val start = when (kind) {
             PeriodKind.WEEK -> startOfWeek(epochMs, tz, weekStart)
             PeriodKind.MONTH -> startOfMonth(epochMs, tz)
             PeriodKind.YEAR -> startOfYear(epochMs, tz)
+            // Calendar.add keeps local wall time, so a window across a DST change still starts at midnight.
+            PeriodKind.LAST_7_DAYS, PeriodKind.LAST_30_DAYS ->
+                startOfDay(cal(tz, startOfDay(epochMs, tz)).apply { add(Calendar.DAY_OF_MONTH, -(kind.rollingDays - 1)) }.timeInMillis, tz)
         }
         return Period(kind, start, startOfDay(addPeriods(kind, start, 1, tz), tz))
     }
@@ -121,9 +140,16 @@ object HistoryCalendar {
     fun next(period: Period, tz: TimeZone): Period = shift(period, 1, tz)
 
     /**
+     * An instant [periodContaining] maps back to [period] whatever the week start: a calendar
+     * period's first instant, a rolling window's last (its last day is what places it).
+     */
+    fun anchorOf(period: Period): Long = if (period.kind.isRolling) period.endMs - 1 else period.startMs
+
+    /**
      * The same local point in the previous period, for comparing an unfinished period with the
      * same stretch of the one before: Tuesday 3pm this week -> Tuesday 3pm last week; Dec 4 -> Nov 4;
-     * Mar 31 -> Feb 28/29 (clamped to the shorter month); Feb 29 -> Feb 28 last year.
+     * Mar 31 -> Feb 28/29 (clamped to the shorter month); Feb 29 -> Feb 28 last year; a rolling
+     * window: the same time of day [PeriodKind.rollingDays] days earlier.
      */
     fun samePointInPrevious(kind: PeriodKind, epochMs: Long, tz: TimeZone): Long =
         addPeriods(kind, epochMs, -1, tz)
@@ -134,12 +160,13 @@ object HistoryCalendar {
             PeriodKind.WEEK -> c.add(Calendar.DAY_OF_MONTH, 7 * steps)
             PeriodKind.MONTH -> c.add(Calendar.MONTH, steps)
             PeriodKind.YEAR -> c.add(Calendar.YEAR, steps)
+            PeriodKind.LAST_7_DAYS, PeriodKind.LAST_30_DAYS -> c.add(Calendar.DAY_OF_MONTH, kind.rollingDays * steps)
         }
         return c.timeInMillis
     }
 
     /** Days since 1970-01-01 of the first day of the week containing [dayKey] (time-zone free). */
-    private fun weekStartEpochDay(dayKey: Int, weekStart: Int): Long {
+    internal fun weekStartEpochDay(dayKey: Int, weekStart: Int): Long {
         val c = Calendar.getInstance(UTC, Locale.US).apply {
             clear()
             set(dayKey / 10000, dayKey / 100 % 100 - 1, dayKey % 100)

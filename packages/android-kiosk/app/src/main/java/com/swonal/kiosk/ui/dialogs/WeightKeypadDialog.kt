@@ -23,8 +23,7 @@ class WeightKeypadDialog : NumericKeypadDialog() {
         get() = "Valid range: " + limits.rangeLabel(activeUnit, " – ") + if (isKg) " (0.5 KG steps)" else ""
     override val submitLabel: String = "Set Weight"
     override val presets: List<Preset>
-        get() = (if (isKg) listOf(10, 20, 30, 45, 60, 80) else listOf(20, 45, 65, 95, 135, 185))
-            .map { Preset("$it", it.toDouble()) }
+        get() = KeypadPresets.weights(activeUnit).map { Preset("$it", it.toDouble()) }
     override val allowDecimal: Boolean
         get() = isKg
 

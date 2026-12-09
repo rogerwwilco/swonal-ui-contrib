@@ -1,0 +1,13 @@
+node_modules
+dist
+data
+prisma/data
+.env
+.env.*
+*.log
+tests
+coverage
+.git
+*.db
+*.db-wal
+*.db-shm

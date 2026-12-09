@@ -5638,3 +5638,138 @@ def test_persisted_state_after_restart_matches_the_kept_file(tmp_path):
     state = MotorBridge(config).accessory_expectation_state()
     assert state["expected_accessory"] == motor_bridge_mod.UNKNOWN_ACCESSORY
     assert state["persisted"] is False
+
+
+def test_swolectl_experimental_rom_profiles_require_opt_in():
+    from swolectl.messages import (
+        EXPERIMENTAL_RESISTANCE_MODES,
+        ResistanceMode,
+        ResistanceProfile,
+    )
+
+    expected_flags = {
+        ResistanceMode.BELL_ECCENTRIC: 0x0001,
+        ResistanceMode.REVERSE_CHAINS_ECCENTRIC: 0x0002,
+        ResistanceMode.CHAINS_ECCENTRIC: 0x0003,
+        ResistanceMode.QUADRATIC_ECCENTRIC: 0x0005,
+        ResistanceMode.PERTURBATION: 0x0006,
+        ResistanceMode.REVERSE_CHAINS: 0x0007,
+        ResistanceMode.ECCENTRIC_REDUCTION: 0x0008,
+    }
+    assert set(expected_flags.keys()) == set(EXPERIMENTAL_RESISTANCE_MODES)
+
+    for mode, expected_flag in expected_flags.items():
+        with pytest.raises(ValueError, match="experimental"):
+            ResistanceProfile.for_mode(40.0, mode, intensity_percent=25.0)
+
+        profile = ResistanceProfile.for_mode(
+            40.0, mode, intensity_percent=25.0, allow_experimental=True
+        )
+        assert profile.base_tenths_lb == 400
+        assert profile.modifier_04 == 100
+        assert profile.flags == expected_flag
+        assert profile.peak_tenths_lb == 500
+
+        with pytest.raises(ValueError, match="between 0 and 60%"):
+            ResistanceProfile.for_mode(
+                40.0, mode, intensity_percent=65.0, allow_experimental=True
+            )
+
+
+@pytest.mark.asyncio
+async def test_motor_bridge_experimental_modes_opt_in_and_revert():
+    bridge = MotorBridge(make_test_config(mock_mode=True))
+    assert bridge.experimental_modes_enabled is False
+
+    # Refused before opt-in
+    with pytest.raises(ValueError, match="Experimental resistance mode"):
+        await bridge.set_target_weight(40.0, "perturbation", 25)
+
+    # Allowed after opt-in
+    res = await bridge.set_experimental_modes_enabled(True)
+    assert res["experimental_modes_enabled"] is True
+
+    await bridge.set_target_weight(40.0, "perturbation", 25)
+    assert bridge.profile_mode == "perturbation"
+    assert bridge.modifier_pct == 25
+
+    # Clamps modifier_pct to 60% for experimental ROM modes and enforces max_weight
+    await bridge.set_target_weight(40.0, "reverse_chains", 80)
+    assert bridge.profile_mode == "reverse_chains"
+    assert bridge.modifier_pct == 60
+
+    with pytest.raises(ValueError, match="exceeds safety bounds"):
+        await bridge.set_target_weight(150.0, "bell_eccentric", 50)
+
+    # Disabling while disengaged reverts active experimental profile back to standard
+    res_off = await bridge.set_experimental_modes_enabled(False)
+    assert res_off["experimental_modes_enabled"] is False
+    assert res_off["profile_mode"] == "standard"
+    assert bridge.profile_mode == "standard"
+    assert bridge.modifier_pct == 0
+
+
+@pytest.mark.asyncio
+async def test_motor_bridge_opt_out_while_engaged_reverts_before_reengage():
+    from swolectl.messages import ResistanceMode, ResistanceProfile
+
+    configured_profiles = []
+    enabled_count = 0
+    disabled_count = 0
+
+    class FakeController:
+        def __init__(self):
+            self.configured_profile = None
+            self.telemetry = type("T", (), {"device_enabled": False})()
+
+        def configure_resistance(self, profile):
+            self.configured_profile = profile
+            configured_profiles.append(profile)
+
+        def enable_resistance(self):
+            nonlocal enabled_count
+            enabled_count += 1
+            self.telemetry.device_enabled = True
+
+        def disable_resistance(self):
+            nonlocal disabled_count
+            disabled_count += 1
+            # Simulate a fresh board telemetry frame confirming device_enabled == False
+            self.telemetry = type("T", (), {"device_enabled": False})()
+
+    ctrl = FakeController()
+    bridge = MotorBridge(make_test_config(mock_mode=False), controller=ctrl)
+    bridge.state = "IDLE_WEIGHT_OFF"
+
+    await bridge.set_experimental_modes_enabled(True)
+    await bridge.set_target_weight(40.0, "perturbation", 25)
+    await bridge.enable_resistance()
+    assert bridge.weight_enabled is True
+    assert ctrl.configured_profile.flags == 0x0006
+
+    # Opt out while weight is engaged: active lift is not mutated mid-set
+    res_off = await bridge.set_experimental_modes_enabled(False)
+    assert res_off["experimental_modes_enabled"] is False
+    assert bridge.profile_mode == "perturbation"
+
+    # Disengage weight
+    await bridge.disable_resistance()
+    assert bridge.weight_enabled is False
+
+    # Re-engage: must revert to standard profile BEFORE enabling, even though configured_profile was cached
+    await bridge.enable_resistance()
+    assert bridge.profile_mode == "standard"
+    assert bridge.modifier_pct == 0
+    assert ctrl.configured_profile == ResistanceProfile.for_mode(40.0, ResistanceMode.BASIC)
+    assert enabled_count == 2
+    assert disabled_count == 1
+
+
+def test_daemon_experimental_modes_endpoint_requires_enabled_field(monkeypatch):
+    from fastapi.testclient import TestClient
+    import src.main as daemon_main
+
+    monkeypatch.setenv("MOCK_TONAL", "true")
+    with TestClient(daemon_main.app) as client:
+        resp = client.post("/api/motor/experimental-modes", json={})
+        assert resp.status_code == 422

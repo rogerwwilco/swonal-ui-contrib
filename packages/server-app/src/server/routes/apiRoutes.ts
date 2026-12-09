@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { SYNC_PROTOCOL_VERSION } from './syncRoutes';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -7,6 +8,7 @@ import { Exercise, Prisma } from '@prisma/client';
 import { AccessorySchema } from '../accessories';
 import { SetPlanSchema, setPlanColumns } from '../setPlan';
 import { prisma } from '../db';
+import { getServerMode } from '../config';
 import {
   createCustomWorkoutTemplate,
   getExercisesCatalog,
@@ -25,10 +27,18 @@ import {
 import { aiCoachService } from '../services/aiCoach';
 import { computeOverloadSuggestion, OVERLOAD_RECENT_SET_COUNT } from '../services/overloadSuggestion';
 import {
+  DEFAULT_MAX_HR_BPM,
+  heartRateZonesFromMaxHr,
+  LiveHeartRateStore,
+  parseHeartRateSummaryJson,
+} from '../services/heartRate';
+import {
   getDemoPipEnabled,
   getEffectivePublicBaseUrl,
+  getExperimentalModesEnabled,
   getPublicUrlOverride,
   setDemoPipEnabled,
+  setExperimentalModesEnabled,
   setPublicUrlOverride,
 } from '../services/runtimeSettings';
 import { homeAssistantBus } from '../integrations/homeAssistantBus';
@@ -63,8 +73,10 @@ export interface DaemonCommandSender {
   sendToDaemon: (msg: Record<string, unknown>) => boolean;
   broadcastToClients: (msg: Record<string, unknown>) => void;
   isDaemonConnected: () => boolean;
+  isTonalSyncConnected?: () => boolean;
   /** Fail-safe WEIGHT OFF (daemon socket and loopback HTTP), sent before an active workout ends abnormally. */
   disableResistance: () => Promise<boolean>;
+  updateExperimentalModes?: (enabled: boolean) => Promise<{ ok: boolean; enabled: boolean }>;
 }
 
 const UserBaseSchema = z.object({
@@ -130,7 +142,23 @@ const LogSetSchema = z.object({
   userId: z.string().uuid().optional(),
   exerciseId: z.string().uuid(),
   setNumber: z.number().int().min(1),
-  mode: z.enum(['standard', 'eccentric', 'chains', 'spotter', 'burnout', 'smart_flex']).default('standard'),
+  mode: z
+    .enum([
+      'standard',
+      'eccentric',
+      'chains',
+      'spotter',
+      'burnout',
+      'smart_flex',
+      'bell_eccentric',
+      'reverse_chains_eccentric',
+      'chains_eccentric',
+      'quadratic_eccentric',
+      'perturbation',
+      'reverse_chains',
+      'eccentric_reduction',
+    ])
+    .default('standard'),
   modifierPct: z.number().int().min(0).max(100).default(0),
   weightLb: z.number().min(MIN_WEIGHT_LB).max(MAX_WEIGHT_LB),
   repsCompleted: z.number().int().min(0).max(500),
@@ -194,12 +222,18 @@ function jsonReferencesExercise(
   return blocksReferenceExercise(blocks, exerciseId, () => jsonMentions(parsed, exerciseId));
 }
 
-export function createApiRouter(bridge: DaemonCommandSender): Router {
+export function createApiRouter(
+  bridge: DaemonCommandSender,
+  liveHeartRateStore?: LiveHeartRateStore
+): Router {
   const router = Router();
+  const liveHeartRate = liveHeartRateStore ?? new LiveHeartRateStore();
 
   router.get('/health', (_req, res) => {
     res.json({
       status: 'ok',
+      syncProtocolVersion: SYNC_PROTOCOL_VERSION,
+      serverMode: getServerMode(),
       daemonConnected: bridge.isDaemonConnected(),
       sessionState: sessionCoordinator.getState(),
       timestamp: new Date().toISOString(),
@@ -237,8 +271,11 @@ const PUBLIC_USER_SELECT = {
         listWorkoutTemplates({ archived: 'include', sort: 'newest' }),
       ]);
       res.json({
+        serverMode: getServerMode(),
         sessionState: sessionCoordinator.getState(),
         daemonConnected: bridge.isDaemonConnected(),
+        tonalSyncConnected: bridge.isTonalSyncConnected?.() ?? false,
+        experimentalModesEnabled: getExperimentalModesEnabled(),
         users,
         exercises,
         templates: templates.map((t) => ({
@@ -246,10 +283,52 @@ const PUBLIC_USER_SELECT = {
           blocks: JSON.parse(t.blocksJson),
           scheduleDays: parseScheduleDays(t.scheduleDays),
         })),
+        heartRate: liveHeartRate.getFresh(),
       });
     } catch (err) {
       next(err);
     }
+  });
+
+  // Live Heart Rate Ingest & Query (for wearables / companion bridges)
+  const HeartRateIngestSchema = z.object({
+    bpm: z.number().min(25).max(250),
+    source: z.string().trim().max(32).optional(),
+    sensorName: z.string().trim().max(80).nullable().optional(),
+    userId: z.string().trim().max(120).nullable().optional(),
+    maxHr: z.number().int().min(110).max(230).optional(),
+  });
+
+  router.get('/heart-rate', (_req, res) => {
+    res.json({
+      heartRate: liveHeartRate.getFresh(),
+      zones: liveHeartRate.getFreshZones(),
+    });
+  });
+
+  router.post('/heart-rate', (req, res, next) => {
+    try {
+      const parsed = HeartRateIngestSchema.parse(req.body);
+      const snapshot = liveHeartRate.record(parsed.bpm, {
+        source: parsed.source ?? 'api',
+        sensorName: parsed.sensorName ?? null,
+        userId: parsed.userId ?? sessionCoordinator.getState().activeUserId ?? null,
+        maxHr: parsed.maxHr,
+      });
+      if (!snapshot) {
+        return res.status(400).json({ error: 'Invalid bpm (must be 25..250)' });
+      }
+      bridge.broadcastToClients({ type: 'heart_rate', heartRate: snapshot });
+      res.json({ ok: true, heartRate: snapshot });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.delete('/heart-rate', (_req, res) => {
+    liveHeartRate.clear();
+    bridge.broadcastToClients({ type: 'heart_rate', heartRate: null });
+    res.json({ ok: true });
   });
 
   // Users
@@ -333,14 +412,12 @@ const PUBLIC_USER_SELECT = {
           data: { deletedAt: now },
         }),
       ]);
+      const deletingWorkInLifter = sessionCoordinator.getState().partnerModeEnabled;
+      sessionCoordinator.removeWorkInParticipant(req.params.id);
       if (sessionCoordinator.getState().activeUserId === req.params.id) {
-        const nextUser = await prisma.user.findFirst({
-          where: { deletedAt: null },
-          orderBy: { createdAt: 'asc' },
+        await sessionCoordinator.selectFallbackIfMissing(prisma, () => {
+          if (deletingWorkInLifter) bridge.sendToDaemon({ type: 'reset_reps' });
         });
-        if (nextUser) {
-          sessionCoordinator.setActiveUser(nextUser.id);
-        }
       }
       bridge.broadcastToClients({ type: 'users_updated' });
       res.json({ ok: true });
@@ -855,7 +932,12 @@ const PUBLIC_USER_SELECT = {
           },
         },
       });
-      res.json(sessions);
+      res.json(
+        sessions.map((s) => ({
+          ...s,
+          heartRateSummary: parseHeartRateSummaryJson(s.heartRateSummaryJson),
+        }))
+      );
     } catch (err) {
       next(err);
     }
@@ -1016,6 +1098,8 @@ const PUBLIC_USER_SELECT = {
         rotationState.activeSessionId === session.id &&
         effectiveUserId === rotationState.activeUserId
       ) {
+        // End the outgoing set before the load lookup yields to the next lifter.
+        bridge.sendToDaemon({ type: 'reset_reps' });
         const nextState = sessionCoordinator.rotatePartner();
         // This rotation supersedes any older one's weight, held or still being looked up.
         const rotationToken = rotationWeightHold.beginRotation();
@@ -1025,6 +1109,7 @@ const PUBLIC_USER_SELECT = {
         const rotationScope = {
           userId: nextState.activeUserId ?? null,
           sessionId: nextState.activeSessionId ?? null,
+          partnerUserIds: nextState.partnerUserIds,
         };
         // A client's set_weight forwarded to the daemon during the lookup is newer than this rotation's weight.
         const otherSetWeightsAtRotation = rotationWeightHold.otherSetWeightRevision();
@@ -1062,13 +1147,16 @@ const PUBLIC_USER_SELECT = {
           (stateNow.activeUserId ?? null) === rotationScope.userId &&
           (stateNow.activeSessionId ?? null) === rotationScope.sessionId &&
           rotationWeightHold.isLatestRotation(rotationToken);
-        if (!stillThisRotation || rotationWeightHold.otherSetWeightRevision() !== otherSetWeightsAtRotation) {
+        if (!stateNow.partnerModeEnabled || stateNow.partnerUserIds !== rotationScope.partnerUserIds) {
+          // The pair ended during the lookup. Its weight and announcement are no longer due.
+          // The handoff already happened. The outgoing client's next step no longer owns the motor.
+          partnerRotationSuperseded = true;
+        } else if (!stillThisRotation || rotationWeightHold.otherSetWeightRevision() !== otherSetWeightsAtRotation) {
           // The active lifter or session changed during the lookup, a client set a weight meanwhile, or a newer
           // rotation began: this weight is no longer the active lifter's (or is older than the client's or the
           // newer rotation's, even if the lifter and session match again), so it isn't sent (or held), and whatever
           // changed it owns the weight and any held one. The rotation itself stands (it was made above), so the
           // response still says so, and the logging client loads no next step over that weight.
-          bridge.sendToDaemon({ type: 'reset_reps' });
           partnerRotationSuperseded = true;
           if (stillThisRotation) {
             // Only a client's set_weight came in between: the partner is still the active lifter of this
@@ -1091,7 +1179,6 @@ const PUBLIC_USER_SELECT = {
           } else {
             rotationWeightHold.unsentRotation();
           }
-          bridge.sendToDaemon({ type: 'reset_reps' });
 
           partnerRotation = {
             rotatedToUserId: nextUserId,
@@ -1100,8 +1187,10 @@ const PUBLIC_USER_SELECT = {
           announceRotation();
         }
       } else {
-        bridge.sendToDaemon({ type: 'reset_reps' });
-        partnerTurnHeld = rotationState.partnerModeEnabled && rotationState.partnerUserIds.length >= 2;
+        const handoff = sessionCoordinator.workInHandoffSince(activeState);
+        if (handoff.resetReps) bridge.sendToDaemon({ type: 'reset_reps' });
+        partnerTurnHeld = handoff.holdNextLoad ||
+          (rotationState.partnerModeEnabled && rotationState.partnerUserIds.length >= 2);
       }
 
       bridge.broadcastToClients({
@@ -1415,6 +1504,33 @@ const PUBLIC_USER_SELECT = {
           })),
         })),
       });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Experimental Tonal V1 Firmware ROM Modes opt-in
+  router.get('/admin/experimental-modes', (_req, res) => {
+    res.json({ enabled: getExperimentalModesEnabled() });
+  });
+
+  router.post('/admin/experimental-modes', async (req, res, next) => {
+    try {
+      const parsed = z.object({ enabled: z.boolean() }).parse(req.body);
+      if (bridge.updateExperimentalModes) {
+        const result = await bridge.updateExperimentalModes(parsed.enabled);
+        if (!result.ok) {
+          return res.status(502).json({
+            ok: false,
+            enabled: result.enabled,
+            error: 'Motor daemon did not accept the experimental modes update',
+          });
+        }
+        return res.json({ ok: true, enabled: result.enabled });
+      }
+      const enabled = setExperimentalModesEnabled(parsed.enabled);
+      bridge.broadcastToClients({ type: 'experimental_modes_updated', enabled });
+      res.json({ ok: true, enabled });
     } catch (err) {
       next(err);
     }

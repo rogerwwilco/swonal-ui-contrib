@@ -6,6 +6,13 @@ on:
       - main
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish_latest:
+        description: 'Also update the :latest Docker tag (only recommended for main or latest stable release)'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   release-please:
@@ -65,13 +72,13 @@ jobs:
     needs: [release-please]
     # Run builds & Discord notification only on tag pushes (refs/tags/v*) to avoid duplicate
     # runs when RELEASE_PLEASE_TOKEN (PAT) pushes a tag after release-please on main.
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.release-please.result == 'skipped' }}
+    if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.release-please.result == 'skipped' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.release-please.outputs.tag_name || github.ref_name }}
+          ref: ${{ github.ref_name }}
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v7
@@ -95,12 +102,21 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
 
-      - name: Decode Release Keystore (if configured)
+      - name: Cache Offline Vosk Speech Model
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vosk-cache
+          key: vosk-model-small-en-us-0.15-v1
+
+      - name: Decode Release Keystore (Required)
         env:
           SWONAL_KEYSTORE_BASE64: ${{ secrets.SWONAL_KEYSTORE_BASE64 }}
         run: |
-          if [ -n "$SWONAL_KEYSTORE_BASE64" ]; then
-            python3 - <<'PY'
+          if [ -z "$SWONAL_KEYSTORE_BASE64" ]; then
+            echo "::error::SWONAL_KEYSTORE_BASE64 secret is missing. Refusing to publish a debug-signed release APK."
+            exit 1
+          fi
+          python3 - <<'PY'
           import base64, binascii, os, sys
 
           raw = os.environ.get("SWONAL_KEYSTORE_BASE64", "")
@@ -132,24 +148,41 @@ jobs:
               env_file.write(f"SWONAL_KEYSTORE_PATH={out_path}\n")
           print(f"Release keystore configured ({len(data)} bytes).")
           PY
-          else
-            echo "SWONAL_KEYSTORE_BASE64 not set; falling back to default signing config."
-          fi
 
       - name: Build Kiosk APK
         env:
-          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name || github.ref_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
           SWONAL_KEYSTORE_PASSWORD: ${{ secrets.SWONAL_KEYSTORE_PASSWORD }}
           SWONAL_KEY_ALIAS: ${{ secrets.SWONAL_KEY_ALIAS }}
           SWONAL_KEY_PASSWORD: ${{ secrets.SWONAL_KEY_PASSWORD }}
           SWONAL_BUG_REPORT_WEBHOOK: ${{ secrets.SWONAL_BUG_REPORT_WEBHOOK }}
+          SWONAL_VOSK_CACHE_DIR: ${{ runner.temp }}/vosk-cache
         run: |
           VER="${RELEASE_TAG#v}"
           IFS='.' read -r MAJ MIN PAT <<< "${VER%%-*}"
           VCODE=$(( ${MAJ:-1} * 10000 + ${MIN:-0} * 100 + ${PAT:-0} ))
           echo "Building Swonal Kiosk versionName=$VER versionCode=$VCODE (tag=$RELEASE_TAG)"
           cd packages/android-kiosk
-          ./gradlew assembleRelease -PswonalVersionName="$VER" -PswonalVersionCode="$VCODE" --no-daemon
+          ./gradlew assembleRelease \
+            -PswonalVersionName="$VER" \
+            -PswonalVersionCode="$VCODE" \
+            -PswonalRequireReleaseSigning=true \
+            --no-daemon
+
+      - name: Verify Release APK Signature
+        run: |
+          APK="packages/android-kiosk/app/build/outputs/apk/release/app-release.apk"
+          APKSIGNER="$(find "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found in Android SDK build-tools."
+            exit 1
+          fi
+          CERT_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK")"
+          echo "$CERT_OUT"
+          if printf '%s\n' "$CERT_OUT" | grep -qi "CN=Android Debug"; then
+            echo "::error::Built APK is signed with the Android Debug certificate! Aborting release."
+            exit 1
+          fi
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v7
@@ -157,21 +190,49 @@ jobs:
           name: swonal-kiosk-apk
           path: packages/android-kiosk/app/build/outputs/apk/release/app-release.apk
 
+      - name: Build Wear OS & Mobile Companion APKs
+        env:
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name || github.ref_name }}
+          SWONAL_KEYSTORE_PASSWORD: ${{ secrets.SWONAL_KEYSTORE_PASSWORD }}
+          SWONAL_KEY_ALIAS: ${{ secrets.SWONAL_KEY_ALIAS }}
+          SWONAL_KEY_PASSWORD: ${{ secrets.SWONAL_KEY_PASSWORD }}
+        run: |
+          VER="${RELEASE_TAG#v}"
+          IFS='.' read -r MAJ MIN PAT <<< "${VER%%-*}"
+          VCODE=$(( ${MAJ:-1} * 10000 + ${MIN:-0} * 100 + ${PAT:-0} ))
+          echo "Building Swonal Wear & Mobile Companion versionName=$VER versionCode=$VCODE (tag=$RELEASE_TAG)"
+          cd packages/wear-companion
+          ./gradlew :wear:assembleRelease :mobile:assembleRelease -PswonalVersionName="$VER" -PswonalVersionCode="$VCODE" --no-daemon
+
+      - name: Upload Wear OS APK Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: swonal-wear-apk
+          path: packages/wear-companion/wear/build/outputs/apk/release/wear-release.apk
+
+      - name: Upload Mobile Companion APK Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: swonal-wear-mobile-apk
+          path: packages/wear-companion/mobile/build/outputs/apk/release/mobile-release.apk
+
   build-server:
     name: Build Server App Bundle
     needs: [release-please]
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.release-please.result == 'skipped' }}
+    if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.release-please.result == 'skipped' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.release-please.outputs.tag_name || github.ref_name }}
+          ref: ${{ github.ref_name }}
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v7
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: packages/server-app/package-lock.json
 
       - name: Install & Build Server
         run: |
@@ -188,23 +249,163 @@ jobs:
           name: swonal-server-bundle
           path: swonal-server-bundle.tar.gz
 
-  create-release:
-    name: Publish GitHub Release Assets
-    needs: [release-please, build-apk, build-server]
-    if: ${{ !cancelled() && needs.build-apk.result == 'success' && needs.build-server.result == 'success' && (needs.release-please.result == 'success' || needs.release-please.result == 'skipped') }}
+  build-docker:
+    name: Build & Publish Multi-Arch Server / MCP Docker Image
+    needs: [release-please]
+    if: ${{ !cancelled() && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.release-please.result == 'skipped') || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
+    # Serialize GHCR publishes so mutable tags (:latest, :X, :X.Y) cannot race or regress across runs.
+    concurrency:
+      group: docker-publish-ghcr
+      cancel-in-progress: false
     permissions:
-      contents: write
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout Code
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.release-please.outputs.tag_name || github.ref_name }}
+          ref: ${{ github.sha }}
+
+      - name: Determine Mutable Tag Eligibility
+        id: latest_check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PUBLISH_LATEST: ${{ inputs.publish_latest }}
+        run: |
+          IS_LATEST=false
+          IS_LATEST_MAJOR=false
+          IS_LATEST_MINOR=false
+
+          case "$REF" in
+            refs/tags/v*)
+              case "$REF_NAME" in
+                *-*)
+                  # Never promote prerelease tags to mutable tags (:latest, :X, :X.Y).
+                  ;;
+                *)
+                  git fetch --tags --force --quiet
+                  STABLE_TAGS=$(git tag --list 'v*' --sort=-v:refname | grep -v '-' || true)
+                  NEWEST_STABLE=$(printf '%s\n' "$STABLE_TAGS" | head -n 1 || true)
+                  VER="${REF_NAME#v}"
+                  IFS='.' read -r MAJ MIN _ <<< "$VER"
+                  NEWEST_MAJOR=$(printf '%s\n' "$STABLE_TAGS" | grep -E "^v${MAJ}\." | head -n 1 || true)
+                  NEWEST_MINOR=$(printf '%s\n' "$STABLE_TAGS" | grep -E "^v${MAJ}\.${MIN}\." | head -n 1 || true)
+                  [ "$REF_NAME" = "$NEWEST_MAJOR" ] && IS_LATEST_MAJOR=true
+                  [ "$REF_NAME" = "$NEWEST_MINOR" ] && IS_LATEST_MINOR=true
+                  if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+                    if [ "$INPUT_PUBLISH_LATEST" = "true" ] && [ "$REF_NAME" = "$NEWEST_STABLE" ]; then
+                      IS_LATEST=true
+                    fi
+                  elif [ "$REF_NAME" = "$NEWEST_STABLE" ]; then
+                    IS_LATEST=true
+                  fi
+                  ;;
+              esac
+              ;;
+            *)
+              if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$REF" = "refs/heads/main" ] && [ "$INPUT_PUBLISH_LATEST" = "true" ]; then
+                git fetch origin main --quiet
+                if [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ]; then
+                  IS_LATEST=true
+                else
+                  echo "Pinned SHA $(git rev-parse --short HEAD) is behind origin/main; skipping :latest promotion."
+                fi
+              fi
+              ;;
+          esac
+
+          {
+            echo "is_latest=$IS_LATEST"
+            echo "is_latest_major=$IS_LATEST_MAJOR"
+            echo "is_latest_minor=$IS_LATEST_MINOR"
+          } >> "$GITHUB_OUTPUT"
+          echo "Mutable tag eligibility: latest=$IS_LATEST major=$IS_LATEST_MAJOR minor=$IS_LATEST_MINOR"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker Metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.latest_check.outputs.is_latest_minor == 'true' }}
+            type=semver,pattern={{major}},enable=${{ steps.latest_check.outputs.is_latest_major == 'true' }}
+            type=raw,value=latest,enable=${{ steps.latest_check.outputs.is_latest == 'true' }}
+            type=sha,prefix=sha-
+
+      - name: Build and Push Multi-Arch Server / MCP Image
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: packages/server-app
+          file: packages/server-app/Dockerfile
+          build-contexts: |
+            catalog=packages/catalog
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Attest Docker Image Build Provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+  create-release:
+    name: Publish GitHub Release Assets
+    needs: [release-please, build-apk, build-server, build-docker]
+    if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.build-apk.result == 'success' && needs.build-server.result == 'success' && needs.build-docker.result == 'success' && (needs.release-please.result == 'success' || needs.release-please.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
 
       - name: Download APK
         uses: actions/download-artifact@v8
         with:
           name: swonal-kiosk-apk
+          path: release-artifacts/
+
+      - name: Download Wear OS APK
+        uses: actions/download-artifact@v8
+        with:
+          name: swonal-wear-apk
+          path: release-artifacts/
+
+      - name: Download Mobile Companion APK
+        uses: actions/download-artifact@v8
+        with:
+          name: swonal-wear-mobile-apk
           path: release-artifacts/
 
       - name: Download Server
@@ -213,26 +414,362 @@ jobs:
           name: swonal-server-bundle
           path: release-artifacts/
 
-      - name: Rename APK
+      - name: Rename APKs
         env:
-          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name || github.ref_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           mv release-artifacts/app-release.apk "release-artifacts/swonal-kiosk-${RELEASE_TAG}.apk"
+          mv release-artifacts/wear-release.apk "release-artifacts/swonal-wear-${RELEASE_TAG}.apk"
+          mv release-artifacts/mobile-release.apk "release-artifacts/swonal-wear-mobile-${RELEASE_TAG}.apk"
 
-      - name: Attach Assets to Release Please Release
-        if: needs.release-please.outputs.release_created == 'true'
+      - name: Package Tonal Daemon Bundle
+        run: |
+          tar --exclude='__pycache__' --exclude='*.pyc' -czf release-artifacts/swonal-tonal-daemon.tar.gz \
+            -C packages/tonal-daemon \
+            src swolectl pyproject.toml requirements-termux-py38.txt start-daemon.sh supervise-daemon.sh
+
+      - name: Generate Incremental Delta Patch & Checksums
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
-          gh release upload "$RELEASE_TAG" \
-            "release-artifacts/swonal-kiosk-${RELEASE_TAG}.apk" \
-            "release-artifacts/swonal-server-bundle.tar.gz" \
-            --clobber
+          if ! command -v bsdiff >/dev/null 2>&1 || ! command -v bspatch >/dev/null 2>&1; then
+            (timeout 60 sudo apt-get update -qq && timeout 60 sudo apt-get install -y -qq bsdiff) || echo "::warning::Could not install bsdiff; continuing with full APK and checksum manifest only."
+          fi
+          python3 - <<'PY'
+          import hashlib, json, os, shutil, subprocess, tempfile
+
+          repo = os.environ["GITHUB_REPOSITORY"].strip()
+          tag = os.environ["RELEASE_TAG"].strip()
+          version = tag.lstrip("vV")
+          is_prerelease = "-" in tag
+          new_apk_name = f"swonal-kiosk-{tag}.apk"
+          new_apk_path = os.path.join("release-artifacts", new_apk_name)
+          manifest_path = os.path.join("release-artifacts", "swonal-kiosk-checksums.json")
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          full_size = os.path.getsize(new_apk_path)
+          full_sha256 = sha256_file(new_apk_path)
+          manifest = {
+              "version": version,
+              "tagName": tag,
+              "fullAssetName": new_apk_name,
+              "fullSha256": full_sha256,
+              "fullSizeBytes": full_size,
+          }
+          daemon_bundle_name = "swonal-tonal-daemon.tar.gz"
+          daemon_bundle_path = os.path.join("release-artifacts", daemon_bundle_name)
+          if os.path.isfile(daemon_bundle_path):
+              manifest["daemonAssetName"] = daemon_bundle_name
+              manifest["daemonSha256"] = sha256_file(daemon_bundle_path)
+              manifest["daemonSizeBytes"] = os.path.getsize(daemon_bundle_path)
+
+          MAX_DELTA_RELEASES = 5
+          tmp_dir = tempfile.mkdtemp(prefix="swonal-delta-")
+          try:
+              if not (shutil.which("bsdiff") and shutil.which("bspatch")):
+                  print("::warning::bsdiff/bspatch not available; skipping delta patches.")
+              else:
+                  res = subprocess.run(
+                      ["gh", "api", f"repos/{repo}/releases?per_page=30"],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                      timeout=30,
+                  )
+                  if res.returncode != 0:
+                      print(f"::warning::Could not list previous releases ({res.stderr.strip()}); skipping delta patches.")
+                  else:
+                      releases = json.loads(res.stdout or "[]")
+                      candidates = []
+                      for rel in releases:
+                          if rel.get("draft"):
+                              continue
+                          rel_tag = (rel.get("tag_name") or "").strip()
+                          if not rel_tag or rel_tag == tag:
+                              continue
+                          if rel.get("prerelease"):
+                              continue
+                          assets = rel.get("assets") or []
+                          # Prefer swonal-kiosk-*.apk so companion/wear APKs are never selected for kiosk deltas.
+                          kiosk_asset = next(
+                              (
+                                  (a.get("name") or "").strip()
+                                  for a in assets
+                                  if (a.get("name") or "").strip().lower().startswith("swonal-kiosk-")
+                                  and (a.get("name") or "").strip().lower().endswith(".apk")
+                              ),
+                              None,
+                          )
+                          if not kiosk_asset:
+                              kiosk_asset = next(
+                                  (
+                                      (a.get("name") or "").strip()
+                                      for a in assets
+                                      if (a.get("name") or "").strip().lower().endswith(".apk")
+                                      and "wear" not in (a.get("name") or "").strip().lower()
+                                      and "mobile" not in (a.get("name") or "").strip().lower()
+                                  ),
+                                  None,
+                              )
+                          if kiosk_asset:
+                              candidates.append((rel_tag, kiosk_asset))
+                              if len(candidates) >= MAX_DELTA_RELEASES:
+                                  break
+
+                      if not candidates:
+                          print("No previous stable releases with a Kiosk APK asset found; skipping delta patches.")
+                      else:
+                          deltas = []
+                          for prev_tag, prev_asset_name in candidates:
+                              prev_apk_path = os.path.join(tmp_dir, prev_asset_name)
+                              patch_name = f"swonal-kiosk-delta-from-{prev_tag}.bsdiff"
+                              staged_patch_path = os.path.join(tmp_dir, patch_name)
+                              final_patch_path = os.path.join("release-artifacts", patch_name)
+                              reconstructed = os.path.join(tmp_dir, "reconstructed.apk")
+                              try:
+                                  print(f"Fetching previous stable APK {prev_tag}/{prev_asset_name} for delta generation...")
+                                  dl = subprocess.run(
+                                      [
+                                          "gh", "release", "download", prev_tag,
+                                          "--repo", repo,
+                                          "--pattern", prev_asset_name,
+                                          "--dir", tmp_dir,
+                                          "--clobber",
+                                      ],
+                                      capture_output=True,
+                                      text=True,
+                                      check=False,
+                                      timeout=180,
+                                  )
+                                  if dl.returncode != 0 or not os.path.isfile(prev_apk_path):
+                                      print(f"::warning::Failed to download {prev_tag}/{prev_asset_name} ({dl.stderr.strip()}); skipping.")
+                                      continue
+                                  prev_sha256 = sha256_file(prev_apk_path)
+                                  print(f"Generating BSDIFF40 delta {patch_name}...")
+                                  diff_res = subprocess.run(
+                                      ["bsdiff", prev_apk_path, new_apk_path, staged_patch_path],
+                                      capture_output=True,
+                                      text=True,
+                                      check=False,
+                                      timeout=180,
+                                  )
+                                  if diff_res.returncode != 0 or not os.path.isfile(staged_patch_path):
+                                      print(f"::warning::bsdiff failed for {prev_tag} ({diff_res.stderr.strip()}); skipping.")
+                                      continue
+                                  patch_size = os.path.getsize(staged_patch_path)
+                                  if patch_size >= full_size:
+                                      print(
+                                          f"Delta patch {patch_name} ({patch_size} bytes) is not smaller than full APK ({full_size} bytes); omitting."
+                                      )
+                                      continue
+                                  verify_res = subprocess.run(
+                                      ["bspatch", prev_apk_path, reconstructed, staged_patch_path],
+                                      capture_output=True,
+                                      text=True,
+                                      check=False,
+                                      timeout=120,
+                                  )
+                                  reconstructed_sha = sha256_file(reconstructed) if (
+                                      verify_res.returncode == 0 and os.path.isfile(reconstructed)
+                                  ) else ""
+                                  if reconstructed_sha != full_sha256:
+                                      print(f"::warning::Delta round-trip verification failed for {prev_tag}; omitting.")
+                                      continue
+                                  patch_sha256 = sha256_file(staged_patch_path)
+                                  shutil.move(staged_patch_path, final_patch_path)
+                                  savings_pct = (1.0 - (patch_size / float(full_size))) * 100.0
+                                  print(
+                                      f"Verified delta patch {patch_name}: "
+                                      f"{patch_size / (1024 * 1024):.1f} MB vs {full_size / (1024 * 1024):.1f} MB full "
+                                      f"({savings_pct:.1f}% smaller)."
+                                  )
+                                  deltas.append({
+                                      "fromVersion": prev_tag.lstrip("vV"),
+                                      "fromTag": prev_tag,
+                                      "fromSha256": prev_sha256,
+                                      "assetName": patch_name,
+                                      "sha256": patch_sha256,
+                                      "sizeBytes": patch_size,
+                                  })
+                              finally:
+                                  for tmp_file in (prev_apk_path, staged_patch_path, reconstructed):
+                                      if os.path.isfile(tmp_file):
+                                          os.remove(tmp_file)
+
+                          if deltas:
+                              manifest["deltas"] = deltas
+                              # Preserve legacy top-level fields for v2.22–v2.25 clients (newest previous stable release).
+                              latest_delta = deltas[0]
+                              manifest.update({
+                                  "patchFromVersion": latest_delta["fromVersion"],
+                                  "patchFromTag": latest_delta["fromTag"],
+                                  "patchFromSha256": latest_delta["fromSha256"],
+                                  "patchAssetName": latest_delta["assetName"],
+                                  "patchSha256": latest_delta["sha256"],
+                                  "patchSizeBytes": latest_delta["sizeBytes"],
+                              })
+                              print(f"Published {len(deltas)} verified delta patches (from {', '.join(d['fromTag'] for d in deltas)}).")
+          except Exception as exc:
+              print(f"::warning::Unexpected error during delta generation ({exc}); continuing with full APK only.")
+          finally:
+              shutil.rmtree(tmp_dir, ignore_errors=True)
+
+          with open(manifest_path, "w", encoding="utf-8") as mf:
+              json.dump(manifest, mf, indent=2)
+              mf.write("\n")
+          print(f"Wrote checksum manifest: {manifest_path}")
+
+          # Also generate BSDIFF40 delta patch & checksum manifest for the Android Mobile Companion APK
+          # (including SHA-256 metadata for the matching Wear OS APK).
+          mobile_apk_name = f"swonal-wear-mobile-{tag}.apk"
+          mobile_apk_path = os.path.join("release-artifacts", mobile_apk_name)
+          mobile_manifest_path = os.path.join("release-artifacts", "swonal-wear-mobile-checksums.json")
+          wear_apk_name = f"swonal-wear-{tag}.apk"
+          wear_apk_path = os.path.join("release-artifacts", wear_apk_name)
+          if os.path.isfile(mobile_apk_path):
+              mobile_full_size = os.path.getsize(mobile_apk_path)
+              mobile_full_sha256 = sha256_file(mobile_apk_path)
+              mobile_manifest = {
+                  "version": version,
+                  "tagName": tag,
+                  "fullAssetName": mobile_apk_name,
+                  "fullSha256": mobile_full_sha256,
+                  "fullSizeBytes": mobile_full_size,
+              }
+              if os.path.isfile(wear_apk_path):
+                  mobile_manifest.update({
+                      "wearAssetName": wear_apk_name,
+                      "wearSha256": sha256_file(wear_apk_path),
+                      "wearSizeBytes": os.path.getsize(wear_apk_path),
+                  })
+
+              mobile_tmp = tempfile.mkdtemp(prefix="swonal-mobile-delta-")
+              try:
+                  if shutil.which("bsdiff") and shutil.which("bspatch"):
+                      res_m = subprocess.run(
+                          ["gh", "api", f"repos/{repo}/releases?per_page=15"],
+                          capture_output=True,
+                          text=True,
+                          check=False,
+                          timeout=30,
+                      )
+                      releases_m = json.loads(res_m.stdout or "[]") if res_m.returncode == 0 else []
+                      prev_m_tag = None
+                      prev_m_asset = None
+                      for rel in releases_m:
+                          if rel.get("draft"):
+                              continue
+                          rel_tag = (rel.get("tag_name") or "").strip()
+                          if not rel_tag or rel_tag == tag:
+                              continue
+                          if not is_prerelease and rel.get("prerelease"):
+                              continue
+                          m_asset = next(
+                              (
+                                  (a.get("name") or "").strip()
+                                  for a in (rel.get("assets") or [])
+                                  if (a.get("name") or "").strip().lower().startswith("swonal-wear-mobile-")
+                                  and (a.get("name") or "").strip().lower().endswith(".apk")
+                              ),
+                              None,
+                          )
+                          if m_asset:
+                              prev_m_tag = rel_tag
+                              prev_m_asset = m_asset
+                              break
+
+                      if prev_m_tag and prev_m_asset:
+                          print(f"[mobile] Fetching previous release APK {prev_m_tag}/{prev_m_asset} for delta generation...")
+                          dl_m = subprocess.run(
+                              [
+                                  "gh", "release", "download", prev_m_tag,
+                                  "--repo", repo,
+                                  "--pattern", prev_m_asset,
+                                  "--dir", mobile_tmp,
+                                  "--clobber",
+                              ],
+                              capture_output=True,
+                              text=True,
+                              check=False,
+                              timeout=180,
+                          )
+                          prev_m_path = os.path.join(mobile_tmp, prev_m_asset)
+                          if dl_m.returncode == 0 and os.path.isfile(prev_m_path):
+                              prev_m_sha = sha256_file(prev_m_path)
+                              m_patch_name = f"swonal-wear-mobile-delta-from-{prev_m_tag}.bsdiff"
+                              staged_m_patch = os.path.join(mobile_tmp, m_patch_name)
+                              final_m_patch = os.path.join("release-artifacts", m_patch_name)
+                              diff_m = subprocess.run(
+                                  ["bsdiff", prev_m_path, mobile_apk_path, staged_m_patch],
+                                  capture_output=True,
+                                  text=True,
+                                  check=False,
+                                  timeout=180,
+                              )
+                              if diff_m.returncode == 0 and os.path.isfile(staged_m_patch):
+                                  m_patch_size = os.path.getsize(staged_m_patch)
+                                  if m_patch_size < mobile_full_size:
+                                      m_recon = os.path.join(mobile_tmp, "reconstructed-mobile.apk")
+                                      ver_m = subprocess.run(
+                                          ["bspatch", prev_m_path, m_recon, staged_m_patch],
+                                          capture_output=True,
+                                          text=True,
+                                          check=False,
+                                          timeout=120,
+                                      )
+                                      if ver_m.returncode == 0 and os.path.isfile(m_recon) and sha256_file(m_recon) == mobile_full_sha256:
+                                          m_patch_sha = sha256_file(staged_m_patch)
+                                          shutil.move(staged_m_patch, final_m_patch)
+                                          mobile_manifest.update({
+                                              "patchFromVersion": prev_m_tag.lstrip("vV"),
+                                              "patchFromTag": prev_m_tag,
+                                              "patchFromSha256": prev_m_sha,
+                                              "patchAssetName": m_patch_name,
+                                              "patchSha256": m_patch_sha,
+                                              "patchSizeBytes": m_patch_size,
+                                          })
+                                          print(f"[mobile] Verified delta patch {m_patch_name} ({m_patch_size} B vs {mobile_full_size} B).")
+              except Exception as exc:
+                  print(f"::warning::[mobile] Unexpected error during delta generation ({exc}); continuing with full APK only.")
+              finally:
+                  shutil.rmtree(mobile_tmp, ignore_errors=True)
+
+              with open(mobile_manifest_path, "w", encoding="utf-8") as mmf:
+                  json.dump(mobile_manifest, mmf, indent=2)
+                  mmf.write("\n")
+              print(f"[mobile] Wrote checksum manifest: {mobile_manifest_path}")
+          PY
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          (
+            cd release-artifacts
+            sha256sum ./* > SHA256SUMS.txt
+            sed -i 's| \./| |g' SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Attest Release Artifact Provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-artifacts/swonal-kiosk-*.apk
+            release-artifacts/swonal-wear-*.apk
+            release-artifacts/swonal-server-bundle.tar.gz
+            release-artifacts/swonal-tonal-daemon.tar.gz
+            release-artifacts/SHA256SUMS.txt
 
       - name: Extract Human-Readable Changelog
         env:
-          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name || github.ref_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           python3 - "$RELEASE_TAG" <<'PY' > release-notes.md
           import re, sys
@@ -248,8 +785,7 @@ jobs:
               print(m.group(1).strip())
           PY
 
-      - name: Create GitHub Release (Manual Tag)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}
@@ -257,13 +793,21 @@ jobs:
           generate_release_notes: true
           files: |
             release-artifacts/swonal-kiosk-${{ github.ref_name }}.apk
+            release-artifacts/swonal-kiosk-checksums.json
+            release-artifacts/swonal-kiosk-delta-from-*.bsdiff
+            release-artifacts/swonal-wear-${{ github.ref_name }}.apk
+            release-artifacts/swonal-wear-mobile-${{ github.ref_name }}.apk
+            release-artifacts/swonal-wear-mobile-checksums.json
+            release-artifacts/swonal-wear-mobile-delta-from-*.bsdiff
             release-artifacts/swonal-server-bundle.tar.gz
+            release-artifacts/swonal-tonal-daemon.tar.gz
+            release-artifacts/SHA256SUMS.txt
 
       - name: Notify Discord (if configured)
         continue-on-error: true
         env:
           DISCORD_RELEASE_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
-          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name || github.ref_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           if [ -z "$DISCORD_RELEASE_WEBHOOK" ]; then
@@ -281,6 +825,10 @@ jobs:
           is_pre = "-" in tag
           release_url = f"https://github.com/{repo}/releases/tag/{tag}"
           apk_url = f"https://github.com/{repo}/releases/download/{tag}/swonal-kiosk-{tag}.apk"
+          mobile_apk_url = f"https://github.com/{repo}/releases/download/{tag}/swonal-wear-mobile-{tag}.apk"
+          wear_apk_url = f"https://github.com/{repo}/releases/download/{tag}/swonal-wear-{tag}.apk"
+          image_tag = tag.lstrip("v")
+          docker_image = f"ghcr.io/{repo.lower()}:{image_tag}"
 
           notes = ""
           if os.path.exists("release-notes.md"):
@@ -306,6 +854,21 @@ jobs:
                           {
                               "name": "Android Kiosk APK",
                               "value": f"[swonal-kiosk-{tag}.apk]({apk_url})",
+                              "inline": True,
+                          },
+                          {
+                              "name": "Android Companion APK",
+                              "value": f"[swonal-wear-mobile-{tag}.apk]({mobile_apk_url})",
+                              "inline": True,
+                          },
+                          {
+                              "name": "Wear OS APK",
+                              "value": f"[swonal-wear-{tag}.apk]({wear_apk_url})",
+                              "inline": True,
+                          },
+                          {
+                              "name": "Server / MCP Docker Image",
+                              "value": f"`{docker_image}`",
                               "inline": True,
                           },
                           {

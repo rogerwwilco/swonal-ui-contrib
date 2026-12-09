@@ -27,6 +27,67 @@ object RootShell {
     /** Exit code when su started but its outcome couldn't be read: the command may still be running. */
     const val OUTCOME_UNKNOWN = -2
 
+    enum class RootAccessState {
+        GRANTED,
+        DENIED,
+        TIMED_OUT,
+        UNAVAILABLE
+    }
+
+    data class RootAccessStatus(
+        val state: RootAccessState,
+        val detail: String
+    ) {
+        val isGranted: Boolean get() = state == RootAccessState.GRANTED
+
+        val summaryLabel: String
+            get() = when (state) {
+                RootAccessState.GRANTED -> "Granted (uid=0)"
+                RootAccessState.DENIED -> if (detail.isNotBlank()) "Denied ($detail)" else "Denied"
+                RootAccessState.TIMED_OUT -> "Timed out (check Magisk prompt)"
+                RootAccessState.UNAVAILABLE -> if (detail.isNotBlank()) "Unavailable ($detail)" else "Unavailable"
+            }
+    }
+
+    /**
+     * Pure classifier for `su -c "id -u"` output (unit-tested on JVM).
+     */
+    internal fun classifyRootCheck(result: CommandResult?): RootAccessStatus {
+        if (result == null) {
+            return RootAccessStatus(RootAccessState.TIMED_OUT, "su timed out")
+        }
+        if (result.exitCode == EXEC_FAILED) {
+            return RootAccessStatus(
+                RootAccessState.UNAVAILABLE,
+                result.stderr.ifBlank { "su binary not found" }.take(120)
+            )
+        }
+        val uidZero = result.exitCode == 0 && result.stdout
+            .lineSequence()
+            .map { it.trim() }
+            .any { it == "0" }
+        if (uidZero) {
+            return RootAccessStatus(RootAccessState.GRANTED, "uid=0")
+        }
+        val detail = result.stderr
+            .ifBlank { result.stdout }
+            .ifBlank { "exit ${result.exitCode}" }
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(120)
+        return RootAccessStatus(RootAccessState.DENIED, detail)
+    }
+
+    /**
+     * Probes or triggers Magisk Superuser access via `su -c "id -u"`.
+     * Use a longer [timeoutMs] (e.g. 15_000L) when invoked interactively so the user can approve
+     * Magisk's Superuser grant dialog, and a shorter timeout (e.g. 3_000L) for background diagnostics.
+     */
+    suspend fun checkRootAccess(timeoutMs: Long = 5_000L): RootAccessStatus {
+        val res = runWithTimeout("id -u", timeoutMs)
+        return classifyRootCheck(res)
+    }
+
     suspend fun runWithTimeout(command: String, timeoutMs: Long): CommandResult? {
         val process = try {
             withContext(Dispatchers.IO) { Runtime.getRuntime().exec(arrayOf("su", "-c", command)) }

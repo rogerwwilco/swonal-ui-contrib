@@ -12,7 +12,7 @@ function source(name: string): string {
 describe('motor notices are announced and hide no other feedback', () => {
   it('Companion: one live region always mounted, with the motor notice and the toast each on its own line', () => {
     const view = source('CompanionView.tsx');
-    const region = view.indexOf('<div role="status" aria-live="polite" className="max-w-lg mx-auto w-full px-4">');
+    const region = view.indexOf('<div role="status" aria-live="polite"');
     expect(region, 'no persistent live region').toBeGreaterThanOrEqual(0);
     // Not inside a conditional: the line before it opens no `&& (`.
     const before = view.slice(view.lastIndexOf('\n', view.lastIndexOf('\n', region) - 1), region);

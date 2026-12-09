@@ -30,12 +30,19 @@ Run the clean-room local CI suite before opening a PR (isolates SQLite and never
 ./scripts/ci-local.sh
 ```
 
-If you changed Android UI/serialization code and have the Android SDK installed, also verify the release R8 build:
+If you changed Android UI/serialization code and have the Android SDK installed, also verify API 23 Lint and the release R8 build:
 
 ```bash
 cd packages/android-kiosk
-./gradlew :app:testDebugUnitTest :app:assembleRelease --console=plain
+./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease --console=plain
 ```
+
+## Versioning, Releases & Automation
+
+- **Lockstep Monorepo Versioning:** Root `version.properties` is the single source of truth for the release version (`release-please` bumps it alongside `packages/server-app/package.json` and `packages/tonal-daemon/pyproject.toml`). Android Gradle builds derive `versionName` and `versionCode` from `version.properties` automatically unless overridden with `-PswonalVersionName` / `-PswonalVersionCode`.
+- **Cross-Version Protocol Compatibility:** `/api/health` on both `server-app` and `android-kiosk` exposes `syncProtocolVersion` so clients running slightly different releases can detect incompatibilities gracefully.
+- **Release Integrity:** Tag releases (`v*`) require a configured release keystore (`-PswonalRequireReleaseSigning=true` + `apksigner verify`), verify the cached offline Vosk speech model by SHA-256, publish multi-arch (`linux/amd64`, `linux/arm64`) non-root Docker images to GHCR, generate `SHA256SUMS.txt` + BSDIFF40 delta patches from the last 5 stable releases, and emit GitHub Artifact Attestations.
+- **Dependency Updates:** Weekly grouped dependency PRs are configured in `renovate.json` across npm, Python, Gradle (`libs.versions.toml`), Docker, and GitHub Actions.
 
 If you do not have an Android SDK or physical Tonal V1 hardware locally, mention that clearly in your PR description — GitHub Actions (`CI Gate`) runs only the suites needed for your changed paths.
 

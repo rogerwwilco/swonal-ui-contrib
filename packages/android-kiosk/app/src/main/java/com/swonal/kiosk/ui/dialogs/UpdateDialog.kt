@@ -9,13 +9,17 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.swonal.kiosk.BuildConfig
 import com.swonal.kiosk.net.AppUpdateInfo
 import com.swonal.kiosk.net.AppUpdateManager
 import com.swonal.kiosk.net.UpdateInstallResult
 import com.swonal.kiosk.theme.SwonalFonts
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -29,15 +33,40 @@ class UpdateDialog : BaseSwonalDialog() {
 
     override val maxDialogWidthDp: Int = 520
 
-    private var updateInfo: AppUpdateInfo? = null
     private var installing = false
+    private var installJob: Job? = null
+
+    private fun resolveUpdateInfo(): AppUpdateInfo? {
+        val args = arguments
+        val versionName = args?.getString(ARG_VERSION_NAME)
+        val apkUrl = args?.getString(ARG_APK_URL)
+        if (!versionName.isNullOrBlank() && !apkUrl.isNullOrBlank()) {
+            return AppUpdateInfo(
+                versionName = versionName,
+                tagName = args.getString(ARG_TAG_NAME).orEmpty().ifBlank { "v$versionName" },
+                title = args.getString(ARG_TITLE).orEmpty().ifBlank { "Swonal v$versionName" },
+                changelogBullets = args.getStringArrayList(ARG_CHANGELOG)?.toList().orEmpty(),
+                apkDownloadUrl = apkUrl,
+                apkSizeBytes = args.getLong(ARG_APK_SIZE, 0L),
+                publishedAt = args.getString(ARG_PUBLISHED_AT).orEmpty(),
+                deltaDownloadUrl = args.getString(ARG_DELTA_URL),
+                deltaSizeBytes = args.getLong(ARG_DELTA_SIZE, 0L),
+                deltaFromVersion = args.getString(ARG_DELTA_FROM_VERSION),
+                deltaAssetName = args.getString(ARG_DELTA_ASSET_NAME),
+                checksumManifestUrl = args.getString(ARG_CHECKSUM_URL),
+                daemonDownloadUrl = args.getString(ARG_DAEMON_URL),
+                daemonSizeBytes = args.getLong(ARG_DAEMON_SIZE, 0L)
+            )
+        }
+        return AppUpdateManager.latestAvailableUpdate
+    }
 
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
         savedInstanceState: Bundle?
     ): View {
-        val info = updateInfo ?: AppUpdateManager.latestAvailableUpdate
+        val info = resolveUpdateInfo()
         val p = palette
         val d = resources.displayMetrics.density
         val root = createCardRoot(20)
@@ -74,10 +103,28 @@ class UpdateDialog : BaseSwonalDialog() {
             background = p.elevatedPillDrawable(d, 10f, interactive = false)
             setPadding(dp(12), dp(6), dp(12), dp(6))
         })
-        if (info.apkSizeBytes > 0L) {
+        if (info.hasDeltaForCurrentVersion) {
+            val deltaMb = info.deltaSizeBytes / (1024.0 * 1024.0)
+            val label = if (info.apkSizeBytes > 0L) {
+                val fullMb = info.apkSizeBytes / (1024.0 * 1024.0)
+                String.format(java.util.Locale.US, "%.1f MB delta (%.1f MB full)", deltaMb, fullMb)
+            } else {
+                String.format(java.util.Locale.US, "%.1f MB delta", deltaMb)
+            }
+            verRow.addView(TextView(requireContext()).apply {
+                text = label
+                textSize = 11.5f
+                typeface = SwonalFonts.monoBold(requireContext())
+                setTextColor(p.accentInk)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(10) }
+            })
+        } else if (info.apkSizeBytes > 0L) {
             val sizeMb = info.apkSizeBytes / (1024.0 * 1024.0)
             verRow.addView(TextView(requireContext()).apply {
-                text = String.format("%.1f MB", sizeMb)
+                text = String.format(java.util.Locale.US, "%.1f MB", sizeMb)
                 textSize = 11.5f
                 typeface = SwonalFonts.monoBold(requireContext())
                 setTextColor(p.textMuted)
@@ -151,6 +198,23 @@ class UpdateDialog : BaseSwonalDialog() {
         root.addView(statusText)
         root.addView(progressBar)
 
+        // Always-reachable emergency WEIGHT OFF control shown while the dialog is non-cancelable
+        // during installation (works unconditionally even when telemetry is stale or disconnected).
+        val emergencyWeightOffBtn = makePillButton("WEIGHT OFF") {
+            repo.disableWeight()
+            dismissForSafety()
+        }.apply {
+            textSize = 14f
+            typeface = SwonalFonts.interExtraBold(requireContext())
+            setTextColor(p.criticalText)
+            background = p.criticalBannerDrawable(d, 12f, interactive = true)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(48)
+            ).apply { topMargin = dp(10) }
+        }
+
         // Action Buttons
         val btnRow = LinearLayout(requireContext()).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -165,7 +229,7 @@ class UpdateDialog : BaseSwonalDialog() {
                 dismiss()
             }
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(8) }
+            layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(8) }
         }
 
         lateinit var installBtn: TextView
@@ -177,6 +241,7 @@ class UpdateDialog : BaseSwonalDialog() {
                     "Disengage weight before installing updates",
                     Toast.LENGTH_LONG
                 ).show()
+                dismissForSafety()
                 return@makeAccentButton
             }
             installing = true
@@ -187,8 +252,9 @@ class UpdateDialog : BaseSwonalDialog() {
             installBtn.text = "Updating..."
             statusText.visibility = View.VISIBLE
             progressBar.visibility = View.VISIBLE
+            emergencyWeightOffBtn.visibility = View.VISIBLE
 
-            viewLifecycleOwner.lifecycleScope.launch {
+            installJob = viewLifecycleOwner.lifecycleScope.launch {
                 val result = AppUpdateManager.downloadAndInstall(
                     context = requireContext().applicationContext,
                     update = info,
@@ -211,11 +277,13 @@ class UpdateDialog : BaseSwonalDialog() {
                         is UpdateInstallResult.FallbackInstallerLaunched -> {
                             installing = false
                             isCancelable = true
+                            emergencyWeightOffBtn.visibility = View.GONE
                             dismiss()
                         }
                         is UpdateInstallResult.Failed -> {
                             installing = false
                             isCancelable = true
+                            emergencyWeightOffBtn.visibility = View.GONE
                             laterBtn.isEnabled = true
                             laterBtn.alpha = 1f
                             installBtn.isEnabled = true
@@ -227,18 +295,119 @@ class UpdateDialog : BaseSwonalDialog() {
                 }
             }
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1.4f)
+            layoutParams = LinearLayout.LayoutParams(0, dp(48), 1.4f)
         }
 
         btnRow.addView(laterBtn)
         btnRow.addView(installBtn)
         root.addView(btnRow)
+        root.addView(emergencyWeightOffBtn)
         return root
     }
 
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        if (dismissIfWeightEngaged()) return
+
+        // Hardware safety invariant: observe both UI telemetry and direct local daemon telemetry
+        // so UpdateDialog (even while non-cancelable during install) never obscures WEIGHT OFF.
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch {
+                    repo.telemetryFlow.collect { frame ->
+                        if (frame.weightEnabled || repo.isWeightCurrentlyEngaged()) {
+                            dismissIfWeightEngaged(force = true)
+                        }
+                    }
+                }
+                launch {
+                    repo.localDaemon.localTelemetry.collect { frame ->
+                        if (frame.weightEnabled || repo.isWeightCurrentlyEngaged()) {
+                            dismissIfWeightEngaged(force = true)
+                        }
+                    }
+                }
+                // Re-evaluate periodically even when telemetry streams go silent (e.g. >500ms stale)
+                // so a fail-closed engagement state still auto-dismisses the dialog promptly.
+                launch {
+                    while (true) {
+                        delay(250L)
+                        if (dismissIfWeightEngaged()) break
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        dismissIfWeightEngaged()
+    }
+
+    private fun dismissIfWeightEngaged(force: Boolean = false): Boolean {
+        if (!force && !repo.isWeightCurrentlyEngaged()) return false
+        if (isAdded) {
+            Toast.makeText(
+                requireContext(),
+                "Disengage weight before installing updates",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        dismissForSafety()
+        return true
+    }
+
+    private fun dismissForSafety() {
+        installJob?.cancel()
+        installJob = null
+        installing = false
+        isCancelable = true
+        if (isAdded) {
+            if (parentFragmentManager.fragments.any { it is AppSettingsDialog }) {
+                parentFragmentManager.setFragmentResult(RESULT_KEY_SAFETY_DISMISSED, Bundle.EMPTY)
+            }
+            dismissAllowingStateLoss()
+        }
+    }
+
     companion object {
+        const val RESULT_KEY_SAFETY_DISMISSED = "update_dialog_safety_dismissed"
+        private const val ARG_VERSION_NAME = "version_name"
+        private const val ARG_TAG_NAME = "tag_name"
+        private const val ARG_TITLE = "title"
+        private const val ARG_CHANGELOG = "changelog"
+        private const val ARG_APK_URL = "apk_url"
+        private const val ARG_APK_SIZE = "apk_size"
+        private const val ARG_PUBLISHED_AT = "published_at"
+        private const val ARG_DELTA_URL = "delta_url"
+        private const val ARG_DELTA_SIZE = "delta_size"
+        private const val ARG_DELTA_FROM_VERSION = "delta_from_version"
+        private const val ARG_DELTA_ASSET_NAME = "delta_asset_name"
+        private const val ARG_CHECKSUM_URL = "checksum_url"
+        private const val ARG_DAEMON_URL = "daemon_url"
+        private const val ARG_DAEMON_SIZE = "daemon_size"
+
         fun newInstance(info: AppUpdateInfo? = null): UpdateDialog {
-            return UpdateDialog().apply { updateInfo = info }
+            return UpdateDialog().apply {
+                if (info != null) {
+                    arguments = Bundle().apply {
+                        putString(ARG_VERSION_NAME, info.versionName)
+                        putString(ARG_TAG_NAME, info.tagName)
+                        putString(ARG_TITLE, info.title)
+                        putStringArrayList(ARG_CHANGELOG, ArrayList(info.changelogBullets))
+                        putString(ARG_APK_URL, info.apkDownloadUrl)
+                        putLong(ARG_APK_SIZE, info.apkSizeBytes)
+                        putString(ARG_PUBLISHED_AT, info.publishedAt)
+                        putString(ARG_DELTA_URL, info.deltaDownloadUrl)
+                        putLong(ARG_DELTA_SIZE, info.deltaSizeBytes)
+                        putString(ARG_DELTA_FROM_VERSION, info.deltaFromVersion)
+                        putString(ARG_DELTA_ASSET_NAME, info.deltaAssetName)
+                        putString(ARG_CHECKSUM_URL, info.checksumManifestUrl)
+                        putString(ARG_DAEMON_URL, info.daemonDownloadUrl)
+                        putLong(ARG_DAEMON_SIZE, info.daemonSizeBytes)
+                    }
+                }
+            }
         }
     }
 }

@@ -50,6 +50,7 @@ class WorkoutDetailScreen(private val sessionId: String) : HistoryPage {
 
     /** This page lives on the back stack, so Back from an exercise returns to where the lifter had scrolled. */
     private val scroll = ScrollMemory()
+    private val awards = WorkoutAwardsCard()
 
     override fun createView(host: HistoryHost, lifterId: String): View {
         val ctx = host.context
@@ -82,6 +83,7 @@ class WorkoutDetailScreen(private val sessionId: String) : HistoryPage {
             val editable = HistoryEditGate(ui.authRequired, ui.sessionState.activeSessionId).canEdit(sessionId)
             body.addView(header(host, detail, unit, editable, active))
             detail.exercises.forEach { body.addView(exerciseCard(host, it, unit, editable)) }
+            awards.attach(host, body, sessionId, lifterId, active)
             // After layout, so the content is tall enough to scroll back to where it was.
             scroller.post { scroller.scrollTo(0, scroll.restoreTarget()); scroll.restored() }
         }

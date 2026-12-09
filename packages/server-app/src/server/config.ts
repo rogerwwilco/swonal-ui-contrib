@@ -3,6 +3,7 @@ import { z } from 'zod';
 const ServerEnvSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   DATABASE_URL: z.string().optional(),
+  SWONAL_SERVER_MODE: z.enum(['sync-hub', 'kiosk']).default('kiosk'),
   TONAL_DAEMON_URL: z.string().url().default('http://localhost:8765'),
   TONAL_DAEMON_WS_URL: z.string().default('ws://localhost:8765/ws'),
   PUBLIC_URL: z.string().optional().default(''),
@@ -15,6 +16,11 @@ const ServerEnvSchema = z.object({
 });
 
 export type ServerConfig = z.infer<typeof ServerEnvSchema>;
+export type ServerMode = ServerConfig['SWONAL_SERVER_MODE'];
+
+export function getServerMode(cfg?: ServerConfig): ServerMode {
+  return (cfg ?? getServerConfig()).SWONAL_SERVER_MODE;
+}
 
 export function getPublicBaseUrl(cfg?: ServerConfig): string {
   const c = cfg ?? getServerConfig();
@@ -26,6 +32,7 @@ export function getServerConfig(): ServerConfig {
   const parsed = ServerEnvSchema.safeParse({
     PORT: process.env.PORT || undefined,
     DATABASE_URL: process.env.DATABASE_URL || undefined,
+    SWONAL_SERVER_MODE: process.env.SWONAL_SERVER_MODE || undefined,
     TONAL_DAEMON_URL: process.env.TONAL_DAEMON_URL || undefined,
     TONAL_DAEMON_WS_URL: process.env.TONAL_DAEMON_WS_URL || undefined,
     PUBLIC_URL: process.env.PUBLIC_URL ?? '',

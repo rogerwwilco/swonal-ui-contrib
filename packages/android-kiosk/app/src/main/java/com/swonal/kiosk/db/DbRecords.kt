@@ -205,7 +205,8 @@ data class StoredSessionSyncRecord(
      * stored one. Present only from an edit-aware peer; null/missing = an older peer, whose row
      * never changes an existing one's deletion mark (a missing field keeps the local value).
      */
-    val revisionMs: Long? = null
+    val revisionMs: Long? = null,
+    val heartRateSummaryJson: String? = null
 )
 
 @Serializable
@@ -322,6 +323,7 @@ data class SyncPushRequest(
 @Serializable
 data class SyncPushResponse(
     val ok: Boolean = true,
+    val syncProtocolVersion: Int? = null,
     val serverTimeMs: Long = 0L,
     val exerciseIdRemap: Map<String, String> = emptyMap(),
     val acceptedCounts: Map<String, Int> = emptyMap(),
@@ -331,6 +333,7 @@ data class SyncPushResponse(
 
 @Serializable
 data class SyncPullResponse(
+    val syncProtocolVersion: Int? = null,
     val serverTimeMs: Long = 0L,
     val users: List<StoredUserSyncRecord> = emptyList(),
     val exercises: List<StoredExerciseSyncRecord> = emptyList(),

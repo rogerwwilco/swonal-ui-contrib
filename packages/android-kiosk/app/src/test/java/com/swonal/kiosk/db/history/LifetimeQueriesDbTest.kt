@@ -6,11 +6,14 @@ import com.swonal.kiosk.util.IsoTime
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.CountDownLatch
 
 class LifetimeQueriesDbTest {
 
@@ -65,6 +68,44 @@ class LifetimeQueriesDbTest {
     }
 
     private fun rebuildPrLog() = runBlocking { db.withDb { PrLog.rebuildUnlocked(it) } }
+
+    /**
+     * Runs [read] with [write] (a sync pull's write) started on another thread right after the read
+     * has its workouts. Returns what [read] returned and whether the lock was still held at that point.
+     */
+    private suspend fun <T> readWithWriteAfterWorkouts(write: () -> Unit, read: suspend () -> T): Pair<T, Boolean> {
+        var writer: Thread? = null
+        var writerError: Throwable? = null
+        var lockHeld = false
+        db.afterLifetimeWorkoutsForTest = {
+            db.afterLifetimeWorkoutsForTest = null
+            // The rest is read under the lock the workouts were read under, so no write can land in
+            // between; checked directly, whatever the writer's timing.
+            lockHeld = db.dbMutex.isLocked
+            val running = CountDownLatch(1)
+            writer = Thread {
+                running.countDown()
+                try {
+                    write()
+                } catch (t: Throwable) {
+                    writerError = t
+                }
+            }.apply { start() }
+            // Unlocked, the write lands well within this wait; under the read's lock it waits until the read is done.
+            running.await()
+            writer!!.join(500)
+        }
+        val result = try {
+            read()
+        } finally {
+            db.afterLifetimeWorkoutsForTest = null
+        }
+        val w = writer ?: error("the read never reached the hook")
+        w.join(5_000)
+        assertFalse(w.isAlive, "the writer is stuck")
+        writerError?.let { throw it }
+        return result to lockHeld
+    }
 
     @Test
     fun `lifetime totals sum the lifter's own live sets across years`() = runBlocking {
@@ -311,5 +352,57 @@ class LifetimeQueriesDbTest {
         val y = LifetimeRules.yearPeriod(2026, utc)
         assertEquals(at(2026, 1, 1) - 12 * 60 * min, y.startMs)
         assertEquals(at(2027, 1, 1) - 12 * 60 * min, y.endMs)
+    }
+
+    @Test
+    fun `a workout a sync writes while lifetime loads is in all of its numbers or none`() = runBlocking {
+        val first = at(2025, 3, 10)
+        session("w1", alex, first)
+        set("w1", alex, first + 5 * min)
+        val now = at(2026, 12, 4)
+
+        // An older workout, in a year of its own, with more sets of another exercise.
+        val (stats, lockHeld) = readWithWriteAfterWorkouts(
+            write = {
+                session("w0", alex, at(2024, 6, 1))
+                repeat(2) { set("w0", alex, at(2024, 6, 1) + (it + 1) * min, exercise = squat) }
+            },
+            read = { db.historyLifetime(alex, now, utc) }
+        )
+        assertTrue(lockHeld, "lifetime let go of the lock between the workouts and the rest")
+        assertEquals(1, stats.totals.workouts)
+        assertEquals(listOf(2025), stats.years)
+        assertEquals(press, stats.mostDone?.exerciseId)
+
+        // The write did land, and the next read has it in every number.
+        val after = db.historyLifetime(alex, now, utc)
+        assertEquals(2, after.totals.workouts)
+        assertEquals(listOf(2024, 2025), after.years)
+        assertEquals(squat, after.mostDone?.exerciseId)
+    }
+
+    @Test
+    fun `a workout a sync writes while the year in review loads is in all of its numbers or none`() = runBlocking {
+        session("w1", alex, at(2026, 2, 1))
+        set("w1", alex, at(2026, 2, 1) + 5 * min, weight = 100.0)
+        session("w2", alex, at(2026, 3, 1))
+        set("w2", alex, at(2026, 3, 1) + 5 * min, weight = 120.0)
+
+        // The third workout makes the press "most improved" (3+ workouts).
+        val (year, lockHeld) = readWithWriteAfterWorkouts(
+            write = {
+                session("w3", alex, at(2026, 4, 1))
+                set("w3", alex, at(2026, 4, 1) + 5 * min, weight = 150.0)
+            },
+            read = { db.historyYearInReview(alex, 2026, utc) }
+        )
+        assertTrue(lockHeld, "the year in review let go of the lock between the workouts and the rest")
+        assertEquals(2, year.totals.workouts)
+        assertNull(year.mostImproved)
+
+        val after = db.historyYearInReview(alex, 2026, utc)
+        assertEquals(3, after.totals.workouts)
+        val improved = after.mostImproved!!
+        assertEquals(listOf(press, 100.0, 150.0, 3), listOf(improved.exerciseId, improved.fromLb, improved.toLb, improved.workouts))
     }
 }

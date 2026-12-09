@@ -86,13 +86,21 @@ class HistoryBackStackTest {
 class HistoryEntryTest {
 
     @Test
-    fun `new screen is not opened while weight is engaged`() {
-        assertTrue(HistoryEntry.blockedByWeight(tryNewHistory = true) { true })
-        assertFalse(HistoryEntry.blockedByWeight(tryNewHistory = true) { false })
+    fun `History is not opened while weight is engaged`() {
+        assertEquals(HistoryEntry.Open.BLOCKED_BY_WEIGHT, HistoryEntry.decide(stateSaved = false, alreadyShown = false) { true })
+        assertEquals(HistoryEntry.Open.SHOW, HistoryEntry.decide(stateSaved = false, alreadyShown = false) { false })
     }
 
     @Test
-    fun `legacy screen is unchanged and does not read telemetry`() {
-        assertFalse(HistoryEntry.blockedByWeight(tryNewHistory = false) { error("not read") })
+    fun `History opens on Summary, the first tab`() {
+        val tabs = historyTabs()
+        assertEquals(listOf("Summary", "Calendar", "Exercises", "PRs", "Lifetime", "Awards"), tabs.map { it.title })
+        assertTrue(tabs.first() is SummaryTab)
+    }
+
+    @Test
+    fun `History opens once and not after state is saved, without reading weight`() {
+        assertEquals(HistoryEntry.Open.SKIP, HistoryEntry.decide(stateSaved = false, alreadyShown = true) { error("not read") })
+        assertEquals(HistoryEntry.Open.SKIP, HistoryEntry.decide(stateSaved = true, alreadyShown = false) { error("not read") })
     }
 }

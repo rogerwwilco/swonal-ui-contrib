@@ -54,7 +54,7 @@ comparisons, and the exercise chart.
 
 - Replaces today's History screen.
 - Lifter pills at the top choose whose history you see; they apply to every tab.
-- Tabs: **Calendar · Summary · Exercises · PRs · Lifetime**.
+- Tabs: **Summary · Calendar · Exercises · PRs · Lifetime · Awards**.
 - Partner workouts show only the selected lifter's sets, labelled "Partner workout with …".
 
 ## 5. Calendar

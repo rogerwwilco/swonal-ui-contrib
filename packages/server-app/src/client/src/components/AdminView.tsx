@@ -14,7 +14,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { useSwonalState } from '../hooks/useSwonalState';
-import { AccessoryType } from '../types';
+import { AccessoryType, EXPERIMENTAL_DYNAMIC_MODES } from '../types';
 import { accessoryLabel } from '../utils/accessoryLabels';
 import { getContrastTextColor } from '../utils/units';
 import { formatArmTarget, parsePositionSetInput, withRecommended } from '../utils/armPositions';
@@ -35,7 +35,15 @@ export const AdminView: React.FC<AdminViewProps> = ({ swonal }) => {
     wsConnected,
     sendWs,
     refreshBootstrap,
+    isSyncHub,
+    experimentalModesEnabled,
+    setExperimentalModesEnabled,
   } = swonal;
+
+  const [showExpConfirm, setShowExpConfirm] = useState(false);
+  const [expRiskAccepted, setExpRiskAccepted] = useState(false);
+  const [expSaving, setExpSaving] = useState(false);
+  const [expMsg, setExpMsg] = useState<string | null>(null);
 
   const accentTextColor = getContrastTextColor(activeUser?.accentColor ?? '#00F0FF');
 
@@ -235,27 +243,174 @@ export const AdminView: React.FC<AdminViewProps> = ({ swonal }) => {
             <div>
               <h1 className="text-xl sm:text-2xl font-black tracking-tight flex items-center gap-2">
                 <Wrench size={20} style={{ color: 'var(--accent-primary)' }} />
-                <span>Hardware Admin &amp; Exercise Manager</span>
+                <span>{isSyncHub ? 'Exercise Catalog & Media' : 'Hardware Admin & Exercise Manager'}</span>
               </h1>
               <p className="text-xs opacity-70">
-                Real-hardware calibration, latency tuning, and custom exercise/media catalog
+                {isSyncHub
+                  ? 'Manage synced custom exercises and form demo media'
+                  : 'Real-hardware calibration, latency tuning, and custom exercise/media catalog'}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 text-xs font-bold">
-            <a href="/" className="elevated-pill px-3 py-1.5 rounded-xl">
-              Kiosk
-            </a>
-            <a href="/companion" className="elevated-pill px-3 py-1.5 rounded-xl">
-              Companion
-            </a>
+            {isSyncHub ? (
+              <a href="/" className="elevated-pill px-3 py-1.5 rounded-xl">
+                Hub
+              </a>
+            ) : (
+              <>
+                <a href="/" className="elevated-pill px-3 py-1.5 rounded-xl">
+                  Kiosk
+                </a>
+                <a href="/companion" className="elevated-pill px-3 py-1.5 rounded-xl">
+                  Companion
+                </a>
+              </>
+            )}
           </div>
         </div>
       </header>
 
       <main className="max-w-4xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+        {/* 0. Experimental Resistance Modes (Explicit Opt-In) */}
+        <section className="surface-card rounded-3xl p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <ShieldAlert size={22} className="text-amber-400" />
+              <div>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-xl font-black">Experimental Resistance Modes</h2>
+                  <span className="px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider bg-amber-500/20 text-amber-400 border border-amber-500/40">
+                    Experimental
+                  </span>
+                </div>
+                <p className="text-xs opacity-70">
+                  Unexposed Tonal V1 motor-controller ROM curves (0x0013 flags 1–3, 5–8). Disabled by default.
+                </p>
+              </div>
+            </div>
+            <span
+              className={`px-3 py-1 rounded-xl text-xs font-black uppercase ${
+                experimentalModesEnabled
+                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                  : 'elevated-pill opacity-70'
+              }`}
+            >
+              {experimentalModesEnabled ? 'Opted In' : 'Disabled'}
+            </span>
+          </div>
+
+          <div className="rounded-2xl p-4 border border-amber-500/40 bg-amber-500/10 text-xs space-y-2">
+            <p className="font-black uppercase tracking-wider text-amber-400">
+              Warning: Unverified Firmware Curves
+            </p>
+            <p className="opacity-90 leading-relaxed">
+              Opting in exposes 7 Tonal V1 firmware ROM modes that are not exposed by the stock app and lack
+              established safety bounds in <code className="font-mono">swolectl</code>. Peak load stays capped
+              at your configured maximum weight and modifier is limited to 60%, but cable feel may be abrupt or
+              unexpected. Always test at low weight (5–15 lb) first.
+            </p>
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {EXPERIMENTAL_DYNAMIC_MODES.map((m) => (
+                <span
+                  key={m.id}
+                  title={m.description}
+                  className="px-2 py-0.5 rounded-lg bg-black/20 border border-amber-500/30 font-mono text-[11px]"
+                >
+                  {m.label}
+                </span>
+              ))}
+            </div>
+          </div>
+
+          {!experimentalModesEnabled ? (
+            !showExpConfirm ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setExpRiskAccepted(false);
+                  setShowExpConfirm(true);
+                }}
+                className="elevated-pill px-4 py-2.5 rounded-xl text-xs font-black border border-amber-500/40 text-amber-400"
+              >
+                Enable Experimental Modes…
+              </button>
+            ) : (
+              <div className="elevated-pill rounded-2xl p-4 space-y-3 border border-amber-500/40">
+                <label className="flex items-start gap-2.5 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={expRiskAccepted}
+                    onChange={(e) => setExpRiskAccepted(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    I understand these 7 Tonal V1 firmware ROM modes are experimental and unverified, and I
+                    accept responsibility for testing them at low weight first.
+                  </span>
+                </label>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!expRiskAccepted || expSaving}
+                    onClick={async () => {
+                      setExpSaving(true);
+                      try {
+                        await setExperimentalModesEnabled(true);
+                        setShowExpConfirm(false);
+                        setExpRiskAccepted(false);
+                        setExpMsg('Experimental resistance modes enabled.');
+                      } catch {
+                        setExpMsg('Failed to enable experimental resistance modes.');
+                      } finally {
+                        setExpSaving(false);
+                        setTimeout(() => setExpMsg(null), 3500);
+                      }
+                    }}
+                    className="px-4 py-2 rounded-xl text-xs font-black bg-amber-500 text-slate-950 disabled:opacity-40"
+                  >
+                    {expSaving ? 'Saving…' : 'I Understand — Enable Experimental Modes'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowExpConfirm(false);
+                      setExpRiskAccepted(false);
+                    }}
+                    className="elevated-pill px-3.5 py-2 rounded-xl text-xs font-bold"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )
+          ) : (
+            <button
+              type="button"
+              disabled={expSaving}
+              onClick={async () => {
+                setExpSaving(true);
+                try {
+                  await setExperimentalModesEnabled(false);
+                  setExpMsg('Experimental resistance modes disabled.');
+                } catch {
+                  setExpMsg('Failed to disable experimental resistance modes.');
+                } finally {
+                  setExpSaving(false);
+                  setTimeout(() => setExpMsg(null), 3500);
+                }
+              }}
+              className="elevated-pill px-4 py-2.5 rounded-xl text-xs font-bold"
+            >
+              {expSaving ? 'Saving…' : 'Disable Experimental Modes'}
+            </button>
+          )}
+          {expMsg && <p className="text-xs font-bold text-amber-400">{expMsg}</p>}
+        </section>
+
         {/* 1. Hardware Calibration, Latency & Mode Switching */}
+        {!isSyncHub && (
         <section className="surface-card rounded-3xl p-6 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
@@ -391,6 +546,7 @@ export const AdminView: React.FC<AdminViewProps> = ({ swonal }) => {
 
           {hwMsg && <p className="text-xs font-bold text-emerald-400">{hwMsg}</p>}
         </section>
+        )}
 
         {/* 2. Manage Exercises & Form Demo Media */}
         <section className="surface-card rounded-3xl p-6 space-y-5">

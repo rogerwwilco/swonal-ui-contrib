@@ -164,6 +164,7 @@ class EmbeddedSwonalServer(
                     handleApi(session, rawPath)
                 }
                 rawPath.startsWith("/media/") -> handleMediaRequest(rawPath)
+                rawPath == "/agent-setup" -> handleAgentSetupPage()
                 else -> handleStaticWebRequest(rawPath)
             }
         } catch (tooBig: PayloadTooLargeException) {
@@ -256,6 +257,156 @@ class EmbeddedSwonalServer(
                 mimeType = "text/html; charset=utf-8"
             )
         return newChunkedResponse(Response.Status.OK, "text/html; charset=utf-8", indexStream).apply {
+            addHeader("Cache-Control", "no-store")
+        }
+    }
+
+    private fun handleAgentSetupPage(): Response {
+        val html = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Swonal — Converse with Agent Setup</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background:#090d14; color:#e2e8f0; margin:0; padding:24px; }
+    .card { max-width:560px; margin:0 auto; background:#121824; border:1px solid #243044; border-radius:16px; padding:22px; }
+    h1 { font-size:20px; margin:0 0 6px; }
+    p.sub { color:#94a3b8; font-size:13px; margin:0 0 18px; }
+    label { display:block; font-size:12px; font-weight:600; color:#cbd5e1; margin:12px 0 5px; }
+    input[type="text"], input[type="password"], select { width:100%; box-sizing:border-box; padding:11px 12px; border-radius:10px; border:1px solid #2c3b52; background:#0b1019; color:#f8fafc; font-size:14px; }
+    .row { display:flex; gap:10px; margin-top:16px; flex-wrap:wrap; }
+    button { flex:1; min-width:140px; padding:12px 14px; border:none; border-radius:10px; font-weight:700; font-size:14px; cursor:pointer; }
+    .primary { background:#00e5ff; color:#041019; }
+    .secondary { background:#1e293b; color:#e2e8f0; border:1px solid #334155; }
+    .chk { display:flex; align-items:center; gap:8px; margin-top:12px; font-size:13px; color:#cbd5e1; }
+    .status { margin-top:14px; padding:10px 12px; border-radius:10px; font-size:13px; display:none; }
+    .ok { display:block; background:#063125; color:#6ee7b7; border:1px solid #0f766e; }
+    .err { display:block; background:#3b1116; color:#fda4af; border:1px solid #be123c; }
+    .unlock { display:none; margin-bottom:16px; padding:12px; border-radius:10px; background:#1b2232; border:1px solid #334155; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Converse with Agent (Hermes Setup)</h1>
+    <p class="sub">Configure your Hermes Gateway from a laptop or phone browser instead of typing on the Tonal screen.</p>
+
+    <div id="unlockBox" class="unlock">
+      <label for="passcode">Tonal Passcode Required</label>
+      <div class="row" style="margin-top:6px;">
+        <input id="passcode" type="password" placeholder="Enter Tonal passcode" />
+        <button class="primary" style="flex:0 0 auto;" onclick="unlock()">Unlock</button>
+      </div>
+    </div>
+
+    <label for="hermesUrl">Hermes Gateway URL</label>
+    <input id="hermesUrl" type="text" placeholder="http://10.0.0.10:9119" />
+
+    <label for="hermesToken">Auth (user:pass or Bearer Token — leave blank to keep existing)</label>
+    <input id="hermesToken" type="password" placeholder="admin:your-password (or bearer token)" />
+
+    <label for="sessionId">Session ID</label>
+    <input id="sessionId" type="text" value="current" placeholder="current" />
+
+    <label for="ttsMode">Voice Output Mode</label>
+    <select id="ttsMode">
+      <option value="hermes_audio">Hermes Voice (/api/audio/speak + Fallback)</option>
+      <option value="device_tts">On-Device Android TTS Only</option>
+    </select>
+
+    <label class="chk"><input id="handsFree" type="checkbox" checked /> Hands-free continuous listening</label>
+    <label class="chk"><input id="injectCtx" type="checkbox" checked /> Include live Tonal workout context</label>
+
+    <div class="row">
+      <button class="primary" onclick="saveConfig()">Save Settings</button>
+      <button class="secondary" onclick="testConfig()">Test Hermes Connection</button>
+    </div>
+    <div id="statusBox" class="status"></div>
+  </div>
+  <script>
+    const statusBox = document.getElementById('statusBox');
+    function showStatus(ok, msg) {
+      statusBox.className = 'status ' + (ok ? 'ok' : 'err');
+      statusBox.textContent = msg;
+    }
+    async function loadConfig() {
+      const r = await fetch('/api/agent-call/config');
+      if (r.status === 401) {
+        document.getElementById('unlockBox').style.display = 'block';
+        return;
+      }
+      if (!r.ok) return showStatus(false, 'Failed to load config (HTTP ' + r.status + ')');
+      document.getElementById('unlockBox').style.display = 'none';
+      const c = await r.json();
+      document.getElementById('hermesUrl').value = c.hermesBaseUrl || '';
+      document.getElementById('sessionId').value = c.hermesSessionId || 'current';
+      document.getElementById('ttsMode').value = c.ttsMode || 'hermes_audio';
+      document.getElementById('handsFree').checked = c.handsFree !== false;
+      document.getElementById('injectCtx').checked = c.injectWorkoutContext !== false;
+      if (c.hasToken && c.tokenHint) {
+        document.getElementById('hermesToken').placeholder = 'Saved (' + c.tokenHint + ') — leave blank to keep';
+      }
+    }
+    async function unlock() {
+      const passcode = document.getElementById('passcode').value;
+      const r = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode })
+      });
+      if (r.ok) { await loadConfig(); showStatus(true, 'Unlocked.'); }
+      else { showStatus(false, 'Incorrect passcode.'); }
+    }
+    async function saveConfig() {
+      const body = {
+        backend: 'hermes',
+        hermesBaseUrl: document.getElementById('hermesUrl').value.trim(),
+        hermesSessionId: document.getElementById('sessionId').value.trim() || 'current',
+        ttsMode: document.getElementById('ttsMode').value,
+        handsFree: document.getElementById('handsFree').checked,
+        injectWorkoutContext: document.getElementById('injectCtx').checked
+      };
+      const tok = document.getElementById('hermesToken').value.trim();
+      if (tok) body.hermesToken = tok;
+      try {
+        const r = await fetch('/api/agent-call/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          showStatus(false, data.error || ('Save failed (HTTP ' + r.status + ')'));
+          return false;
+        }
+        document.getElementById('hermesToken').value = '';
+        if (data.tokenHint) document.getElementById('hermesToken').placeholder = 'Saved (' + data.tokenHint + ') — leave blank to keep';
+        showStatus(true, 'Saved! Tap Call Agent on the Tonal whenever ready.');
+        return true;
+      } catch (e) {
+        showStatus(false, 'Save failed: ' + (e && e.message ? e.message : 'network error'));
+        return false;
+      }
+    }
+    async function testConfig() {
+      const saved = await saveConfig();
+      if (!saved) return;
+      showStatus(true, 'Testing Hermes Gateway...');
+      try {
+        const r = await fetch('/api/agent-call/test', { method: 'POST' });
+        const data = await r.json().catch(() => ({}));
+        showStatus(Boolean(data.ok), data.message || ('Test failed (HTTP ' + r.status + ')'));
+      } catch (e) {
+        showStatus(false, 'Test failed: ' + (e && e.message ? e.message : 'network error'));
+      }
+    }
+    loadConfig();
+  </script>
+</body>
+</html>
+""".trimIndent()
+        return textResponse(Response.Status.OK, html, mimeType = "text/html; charset=utf-8").apply {
             addHeader("Cache-Control", "no-store")
         }
     }
@@ -622,6 +773,12 @@ class EmbeddedSwonalServer(
                         runCatching { send("""{"type":"error","message":"Invalid weight profile"}""") }
                         return
                     }
+                    if (profile != null && com.swonal.kiosk.model.Units.isExperimentalMode(profile) && !repo.prefs.experimentalModesEnabled) {
+                        runCatching {
+                            send("""{"type":"error","message":"Experimental resistance modes are disabled; opt in from Admin settings first"}""")
+                        }
+                        return
+                    }
                     val mod = obj["modifier_pct"]?.jsonPrimitive?.intOrNull?.coerceIn(0, 100)
                     if (repo.setWeight(w, profile, mod, allowWhileEngaged = false, byLifter = true) == MotorSend.REFUSED) {
                         sendRefusal("set_weight")
@@ -654,7 +811,18 @@ class EmbeddedSwonalServer(
                 "set_partner_mode" -> {
                     val enabled = obj["enabled"]?.jsonPrimitive?.booleanOrNull ?: false
                     val ids = (obj["partnerUserIds"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }
-                    repo.localEngine.setPartnerMode(enabled, ids)
+                    val expected = obj["expectedActiveUserId"]?.jsonPrimitive?.contentOrNull
+                    if (repo.uiStateFlow.value.authRequired) return
+                    if (!enabled) {
+                        repo.setPartnerMode(false)
+                    } else if (expected != null) {
+                        if (ids?.size == 2 && ids.first() == expected) {
+                            repo.setPartnerMode(true, ids[1], expected)
+                        }
+                    } else {
+                        if (repo.isWeightCurrentlyEngaged()) return
+                        repo.localEngine.setPartnerMode(true, ids)
+                    }
                 }
                 "skip_rest_timer" -> repo.skipRestTimer()
                 "start_rest_timer" -> {
@@ -785,7 +953,21 @@ class EmbeddedSwonalServer(
         /** Error code of a /ws command refused because the kiosk is locked. */
         const val REFUSED_LOCKED = "LOCKED"
 
-        private val VALID_WEIGHT_PROFILES = setOf("STANDARD", "ECCENTRIC", "CHAINS", "SPOTTER", "BURNOUT", "SMART_FLEX")
+        private val VALID_WEIGHT_PROFILES = setOf(
+            "STANDARD",
+            "ECCENTRIC",
+            "CHAINS",
+            "SPOTTER",
+            "BURNOUT",
+            "SMART_FLEX",
+            "BELL_ECCENTRIC",
+            "REVERSE_CHAINS_ECCENTRIC",
+            "CHAINS_ECCENTRIC",
+            "QUADRATIC_ECCENTRIC",
+            "PERTURBATION",
+            "REVERSE_CHAINS",
+            "ECCENTRIC_REDUCTION"
+        )
 
         private val SAFE_SINGLE_FILE = Regex("^[A-Za-z0-9._-]+$")
         private val LAN_V4_10 = Regex("^10\\.\\d+\\.\\d+\\.\\d+$")

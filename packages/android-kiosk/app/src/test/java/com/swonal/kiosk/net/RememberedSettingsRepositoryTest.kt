@@ -9,6 +9,7 @@ import com.swonal.kiosk.model.TelemetryFrame
 import com.swonal.kiosk.model.WorkoutBlock
 import com.swonal.kiosk.model.WorkoutBlockItem
 import com.swonal.kiosk.model.WorkoutTemplate
+import com.swonal.kiosk.model.SharedSessionState
 import com.swonal.kiosk.model.WsInboundMessage
 import com.swonal.kiosk.util.IdleActivityTracker
 import com.swonal.kiosk.util.PlaintextTestCipher
@@ -27,6 +28,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -79,14 +81,7 @@ class RememberedSettingsRepositoryTest {
         tempDir = Files.createTempDirectory("swonal-remembered-test-").toFile()
         val prefs = SwonalPreferences(testContext(tempDir))
         prefs.localDaemonUrl = "http://127.0.0.1:${mockDaemon.listeningPort}"
-        repo = SwonalRepository(
-            prefs = prefs,
-            scope = scope,
-            localDaemonOverride = localDaemon,
-            localDbPath = ":memory:",
-            seedCatalogJson = SEED,
-            secretCipherOverride = PlaintextTestCipher
-        )
+        repo = newRepository(prefs)
         runBlocking {
             repo.localEngine.initialize(SEED, includeDemoUsersAndRoutines = false)
             repo.refreshAppState()
@@ -104,6 +99,17 @@ class RememberedSettingsRepositoryTest {
         assertEquals("u-alex", ui.activeUser?.id)
         assertEquals(BENCH, ui.activeExercise?.id)
     }
+
+    private fun newRepository(prefs: SwonalPreferences, api: SwonalApiClient? = null) =
+        SwonalRepository(
+            prefs = prefs,
+            apiClientOverride = api,
+            scope = scope,
+            localDaemonOverride = localDaemon,
+            localDbPath = ":memory:",
+            seedCatalogJson = SEED,
+            secretCipherOverride = PlaintextTestCipher
+        )
 
     @AfterEach
     fun tearDown() {
@@ -177,6 +183,51 @@ class RememberedSettingsRepositoryTest {
         drainSaves()
         assertNull(savedPref("u-alex", BENCH))
         assertNull(savedPref("u-alex", BENCH, ExercisePref.SCOPE_ATTACHMENT))
+    }
+
+    @Test
+    fun `a release counted only by hand with the weight on is remembered, a count entered with the weight off is not`() {
+        frame(on = false, lb = 50.0)
+        frame(on = true, lb = 60.0)
+        // The board counts nothing; the lifter adds three reps by hand while lifting
+        repeat(3) { repo.adjustSetReps(+1) }
+        frame(on = true, lb = 60.0)
+        frame(on = false, lb = 60.0)
+        awaitTrue("hand-counted release remembered") { savedPref("u-alex", BENCH)?.lastReps == 3 }
+        assertEquals(60.0, savedPref("u-alex", BENCH)?.weightLb)
+
+        // Logged afterwards: remembered as released, with the logged reps
+        repo.logCompletedSet()
+        awaitTrue("set logged") { loggedReps.isNotEmpty() }
+        assertEquals(listOf(3), loggedReps)
+        drainSaves()
+        assertEquals(60.0, savedPref("u-alex", BENCH)?.weightLb)
+
+        // A release with nothing counted, then reps added with the weight off: not a lift, as before
+        frame(on = true, lb = 80.0)
+        frame(on = false, lb = 80.0)
+        repeat(2) { repo.adjustSetReps(+1) }
+        frame(on = false, lb = 80.0)
+        drainSaves()
+        assertEquals(60.0, savedPref("u-alex", BENCH)?.weightLb)
+    }
+
+    @Test
+    fun `a tap on a count held from an earlier lift doesn't make a re-grip that counted nothing a lift`() {
+        frame(on = false, lb = 50.0)
+        frame(on = true, lb = 60.0)
+        frame(on = true, reps = 4, lb = 60.0)
+        frame(on = false, lb = 60.0)
+        awaitTrue("release remembered") { savedPref("u-alex", BENCH)?.lastReps == 4 }
+        // Not logged: the lifter takes the weight again at 80 lb and the board counts nothing; a +1
+        // there edits the held count (now 5), which is the 60 lb lift's
+        frame(on = true, lb = 80.0)
+        repo.adjustSetReps(+1)
+        assertEquals(5, repo.setRepCountFlow.value)
+        frame(on = false, lb = 80.0)
+        drainSaves()
+        assertEquals(60.0, savedPref("u-alex", BENCH)?.weightLb)
+        assertEquals(4, savedPref("u-alex", BENCH)?.lastReps)
     }
 
     @Test
@@ -491,9 +542,134 @@ class RememberedSettingsRepositoryTest {
     }
 
     @Test
+    fun `Work-In keeps the lifter shown by the server and rejects a stale picker`() {
+        repo.handleServerMessageForTest(WsInboundMessage.SessionStateUpdate(SharedSessionState(activeUserId = "u-sam")))
+        repo.setPartnerMode(true, "u-sam", "u-alex")
+        assertFalse(repo.uiStateFlow.value.sessionState.partnerModeEnabled)
+
+        repo.setPartnerMode(true, "u-alex", "u-sam")
+        assertEquals("u-sam", repo.localEngine.getSessionState().activeUserId)
+        assertEquals("u-sam", repo.uiStateFlow.value.activeUser?.id)
+        assertEquals("u-alex", repo.uiStateFlow.value.nextLifterId)
+    }
+
+    @Test
+    fun `an offline Work In stop survives enabled snapshots until the server confirms it`() {
+        val server = "http://127.0.0.1:9810"
+        repo.prefs.syncMode = SyncMode.SERVER_SYNC
+        repo.prefs.syncServerUrl = server
+        val prefs = repo.prefs
+        repo.stop()
+        repo = newRepository(prefs, SwonalApiClient(baseUrlProvider = { server }))
+        runBlocking {
+            repo.localEngine.initialize(SEED, includeDemoUsersAndRoutines = false)
+            repo.refreshAppState()
+        }
+        val enabled = SharedSessionState(activeUserId = "u-alex", partnerModeEnabled = true, partnerUserIds = listOf("u-alex", "u-sam"))
+        fun snapshot(state: SharedSessionState) = repo.handleServerMessageForTest(WsInboundMessage.SessionStateUpdate(state))
+        snapshot(enabled)
+        repo.setPartnerMode(false)
+        snapshot(enabled)
+        assertTrue(repo.prefs.hasPendingWorkInStop(server))
+        assertFalse(repo.localEngine.getSessionState().partnerModeEnabled)
+        assertFalse(repo.uiStateFlow.value.sessionState.partnerModeEnabled)
+        snapshot(enabled.copy(partnerModeEnabled = false))
+        assertFalse(repo.prefs.hasPendingWorkInStop(server))
+        snapshot(enabled)
+        assertTrue(repo.localEngine.getSessionState().partnerModeEnabled)
+    }
+
+    @Test
+    fun `sync without a control socket can restart Work In after a stop`() {
+        val server = "http://127.0.0.1:9810"
+        repo.prefs.syncMode = SyncMode.SERVER_SYNC
+        repo.prefs.syncServerUrl = server
+        repo.setPartnerMode(true, "u-sam", "u-alex")
+        repo.setPartnerMode(false)
+        assertFalse(repo.prefs.hasPendingWorkInStop(server))
+        // A previous version may have persisted a stop that this configuration cannot deliver.
+        repo.prefs.setPendingWorkInStop(server, true)
+        repo.setPartnerMode(true, "u-sam", "u-alex")
+        assertTrue(repo.localEngine.getSessionState().partnerModeEnabled)
+        assertFalse(repo.prefs.hasPendingWorkInStop(server))
+    }
+
+    @Test
+    fun `disable wins over a legacy enable before the screen observes it`() {
+        repo.localEngine.setPartnerMode(true, listOf("u-alex", "u-sam"))
+        assertFalse(repo.uiStateFlow.value.sessionState.partnerModeEnabled)
+        repeat(2) { repo.setPartnerMode(false) }
+        assertFalse(repo.localEngine.getSessionState().partnerModeEnabled)
+    }
+
+    @Test
+    fun `a partner request cannot undo a prepared session before its lifter reaches the screen`() = runBlocking {
+        val prepared = repo.localEngine.prepareSession("u-sam")
+        repo.localEngine.activatePreparedSession(prepared)
+        assertEquals("u-alex", repo.uiStateFlow.value.activeUser?.id)
+        repo.setPartnerMode(true, "u-sam", "u-alex")
+        val state = repo.localEngine.getSessionState()
+        assertEquals(prepared.session.id, state.activeSessionId)
+        assertEquals("u-sam", state.activeUserId)
+        assertFalse(state.partnerModeEnabled)
+    }
+
+    @Test
+    fun `confirmed server pair and subsequent disable reach local rotation without replacing the workout`() = runBlocking {
+        val session = repo.localEngine.createSession("u-alex", null)
+        val pair = SharedSessionState(activeUserId = "u-sam", partnerModeEnabled = true,
+            partnerUserIds = listOf("u-sam", "u-alex"))
+        repo.handleServerMessageForTest(WsInboundMessage.SessionStateUpdate(pair))
+        assertEquals("u-sam", repo.localEngine.getSessionState().activeUserId)
+        assertTrue(repo.localEngine.getSessionState().partnerModeEnabled)
+        repo.handleServerMessageForTest(WsInboundMessage.SessionStateUpdate(pair.copy(partnerModeEnabled = false)))
+        assertFalse(repo.localEngine.getSessionState().partnerModeEnabled)
+        assertEquals(session.id, repo.localEngine.getSessionState().activeSessionId)
+    }
+
+    @Test
+    fun `Work-In ends when an outsider switches in or a selected partner is removed`() = runBlocking {
+        val third = repo.localEngine.createUser("Taylor")
+        repo.refreshAppState()
+        repo.setPartnerMode(true, "u-sam")
+
+        repo.localEngine.setActiveUser(third.id)
+        assertFalse(repo.localEngine.getSessionState().partnerModeEnabled)
+        repo.refreshAppState()
+        repo.setPartnerMode(true, "u-sam")
+        assertTrue(repo.localEngine.getSessionState().partnerModeEnabled)
+
+        assertTrue(repo.localEngine.deleteUser("u-sam"))
+        val state = repo.localEngine.getSessionState()
+        assertFalse(state.partnerModeEnabled)
+        assertEquals(listOf(third.id), state.partnerUserIds)
+    }
+
+    @Test
+    fun `three profiles require a partner choice and rotate from the active lifter to that partner`() {
+        val third = runBlocking {
+            repo.localDb.createUser("Taylor").also { repo.refreshAppState() }
+        }
+        frame(on = false, lb = 50.0)
+        repo.switchUser("u-sam")
+        awaitTrue("Sam active") { repo.uiStateFlow.value.activeUser?.id == "u-sam" }
+        repo.setPartnerMode(true)
+        assertFalse(repo.uiStateFlow.value.sessionState.partnerModeEnabled)
+        repo.setPartnerMode(true, third.id)
+        assertEquals(listOf("u-sam", third.id), repo.uiStateFlow.value.sessionState.partnerUserIds)
+        assertEquals(third.id, repo.uiStateFlow.value.nextLifterId)
+        repo.logCompletedSet(5)
+        awaitTrue("chosen partner active") { repo.localEngine.getSessionState().activeUserId == third.id }
+        runBlocking { repo.refreshAppState() }
+        repo.setPartnerMode(false)
+        repo.setPartnerMode(true, "u-alex")
+        assertEquals("u-alex", repo.uiStateFlow.value.nextLifterId)
+    }
+
+    @Test
     fun `a Work-In partner in Free Lift gets their remembered weight`() {
         remember(ExercisePref("u-sam", BENCH, 80.0))
-        repo.togglePartnerMode()
+        repo.setPartnerMode(true)
         frame(on = false, lb = 50.0)
         repo.logCompletedSet(5)
         awaitTrue("rotated") { rotationWeights.isNotEmpty() }
@@ -504,7 +680,7 @@ class RememberedSettingsRepositoryTest {
     @Test
     fun `a Work-In partner on a routine step never gets Free Lift memory`() {
         remember(ExercisePref("u-sam", BENCH, 80.0))
-        repo.togglePartnerMode()
+        repo.setPartnerMode(true)
         frame(on = false, lb = 50.0)
         repo.startWorkoutTemplate(
             WorkoutTemplate(
@@ -753,7 +929,7 @@ class RememberedSettingsRepositoryTest {
     @Test
     fun `launch restore is skipped once a Work-In log rotated to the partner`() {
         remember(ExercisePref("u-sam", ROW, 70.0))
-        repo.togglePartnerMode()
+        repo.setPartnerMode(true)
         frame(on = false, lb = 50.0)
         repo.logCompletedSet(5)
         awaitTrue("rotated") { rotationWeights.isNotEmpty() }
@@ -1258,7 +1434,7 @@ class RememberedSettingsRepositoryTest {
     @Test
     fun `a phone's Free Lift log rotates the Work-In partner to their remembered weight`() {
         remember(ExercisePref("u-sam", BENCH, 70.0))
-        repo.togglePartnerMode()
+        repo.setPartnerMode(true)
         val sessionId = runBlocking {
             val session = repo.localEngine.createSession("u-alex", null)
             repo.refreshAppState()
@@ -1274,7 +1450,7 @@ class RememberedSettingsRepositoryTest {
     @Test
     fun `a phone's log on a routine step never rotates the partner to Free Lift memory`() {
         remember(ExercisePref("u-sam", BENCH, 70.0))
-        repo.togglePartnerMode()
+        repo.setPartnerMode(true)
         frame(on = false, lb = 50.0)
         repo.startWorkoutTemplate(
             WorkoutTemplate(
@@ -1298,7 +1474,7 @@ class RememberedSettingsRepositoryTest {
      * Sam, the partner rotated to, as (phone, kiosk).
      */
     private fun workInFreeLiftRotationFromPhoneThenKiosk(): Pair<Double?, Double> {
-        repo.togglePartnerMode()
+        repo.setPartnerMode(true)
         val sessionId = runBlocking {
             val session = repo.localEngine.createSession("u-alex", null)
             repo.refreshAppState()

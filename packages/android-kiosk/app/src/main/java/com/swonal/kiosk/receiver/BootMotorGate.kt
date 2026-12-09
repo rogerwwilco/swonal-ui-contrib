@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * the motor with nobody. So the rule is: while the boot work runs, the stock handoff is refused and
  * the user retries once it is done. The boot takeover itself is never skipped or interleaved.
  *
- * In-process only: it covers every stock handoff the kiosk starts (app drawer, settings,
+ * In-process only: it covers every stock handoff the kiosk starts (quick preferences, settings,
  * diagnostics, the embedded `/api/daemon/mode/stock` route). A boot command that timed out may still
  * be run by Magisk after the gate reopens; the kiosk can't see that. Its motor state check runs
  * right after the motor command, so a takeover that hadn't landed yet is recorded as not confirmed.

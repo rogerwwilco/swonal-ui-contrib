@@ -35,6 +35,8 @@ export function rotationResendBackoffMs(resendStreak: number): number {
 export interface RotationScope {
   userId: string | null;
   sessionId: string | null;
+  /** Roster identity when this load belongs to a Work-In turn. */
+  partnerUserIds: readonly string[] | null;
 }
 
 interface SentRotation {
@@ -91,7 +93,11 @@ export class RotationWeightHold {
   constructor(
     private readonly scopeNow: () => RotationScope = () => {
       const state = sessionCoordinator.getState();
-      return { userId: state.activeUserId ?? null, sessionId: state.activeSessionId ?? null };
+      return {
+        userId: state.activeUserId,
+        sessionId: state.activeSessionId,
+        partnerUserIds: state.partnerModeEnabled ? state.partnerUserIds : null,
+      };
     }
   ) {}
 
@@ -230,7 +236,8 @@ export class RotationWeightHold {
     }
     if (frame.weight_enabled === true || frame.link_lost === true) return;
     const scope = this.scopeNow();
-    if (scope.userId !== held.scope.userId || scope.sessionId !== held.scope.sessionId) {
+    if (scope.userId !== held.scope.userId || scope.sessionId !== held.scope.sessionId ||
+        scope.partnerUserIds !== held.scope.partnerUserIds) {
       this.held = null;
       return;
     }

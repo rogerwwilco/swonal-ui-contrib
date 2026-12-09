@@ -49,6 +49,7 @@ export interface RuntimeSettingsData {
   apiToken?: string | null;
   favoritePlaylistsByUser?: Record<string, string[]>;
   demoPipByUser?: Record<string, boolean>;
+  experimentalModesEnabled?: boolean;
   aiCoach?: PersistedAiCoachConfig;
   homeAssistant?: PersistedHomeAssistantConfig;
   musicProviders?: PersistedMusicProvidersConfig;
@@ -172,4 +173,15 @@ export function setDemoPipEnabled(userId: string, enabled: boolean): boolean {
   const map = { ...(data.demoPipByUser ?? {}), [userId]: enabled };
   writeSettingsFile({ ...data, demoPipByUser: map });
   return enabled;
+}
+
+export function getExperimentalModesEnabled(): boolean {
+  const data = readSettingsFile();
+  return data.experimentalModesEnabled === true;
+}
+
+export function setExperimentalModesEnabled(enabled: boolean): boolean {
+  const data = readSettingsFile();
+  writeSettingsFile({ ...data, experimentalModesEnabled: Boolean(enabled) });
+  return Boolean(enabled);
 }

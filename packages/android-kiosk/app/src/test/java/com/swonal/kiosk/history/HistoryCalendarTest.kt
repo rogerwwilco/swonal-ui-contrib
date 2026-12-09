@@ -163,6 +163,110 @@ class HistoryCalendarTest {
         assertEquals(Streak(2, 2), HistoryCalendar.weeklyStreak(listOf(20261230, 20270104), 20270105, sun))
     }
 
+    private fun range(p: HistoryCalendar.Period) = show(p.startMs) to show(p.endMs)
+
+    @Test
+    fun `rolling windows are today and the days before it, across months and years`() {
+        // Sun 2026-12-06: the last 7 days are Nov 30 – Dec 6, the last 30 Nov 7 – Dec 6, whatever the week start.
+        val now = at("2026-12-06 15:00")
+        val week = HistoryCalendar.periodContaining(PeriodKind.LAST_7_DAYS, now, ny, sun)
+        assertEquals("2026-11-30 00:00" to "2026-12-07 00:00", range(week))
+        assertEquals(week, HistoryCalendar.periodContaining(PeriodKind.LAST_7_DAYS, now, ny, mon))
+        assertTrue(now in week)
+        assertEquals("2026-11-07 00:00" to "2026-12-07 00:00", range(HistoryCalendar.periodContaining(PeriodKind.LAST_30_DAYS, now, ny, sun)))
+        // Any time of day, from the first instant to the last, gives the same window.
+        assertEquals(week, HistoryCalendar.periodContaining(PeriodKind.LAST_7_DAYS, at("2026-12-06 00:00"), ny, sun))
+        assertEquals(week, HistoryCalendar.periodContaining(PeriodKind.LAST_7_DAYS, at("2026-12-07 00:00") - 1, ny, sun))
+        // Across a new year.
+        assertEquals(
+            "2026-12-28 00:00" to "2027-01-04 00:00",
+            range(HistoryCalendar.periodContaining(PeriodKind.LAST_7_DAYS, at("2027-01-03 08:00"), ny, sun))
+        )
+        // 30 days ending Mar 1: Feb 1 in a leap year (Feb has 29 days), Jan 31 otherwise.
+        assertEquals("2028-02-01 00:00", show(HistoryCalendar.periodContaining(PeriodKind.LAST_30_DAYS, at("2028-03-01 12:00"), ny, sun).startMs))
+        assertEquals("2027-01-31 00:00", show(HistoryCalendar.periodContaining(PeriodKind.LAST_30_DAYS, at("2027-03-01 12:00"), ny, sun).startMs))
+    }
+
+    @Test
+    fun `rolling windows step a whole window at a time and the previous window is right before`() {
+        val week = HistoryCalendar.periodContaining(PeriodKind.LAST_7_DAYS, at("2026-12-06 15:00"), ny, sun)
+        val before = HistoryCalendar.previous(week, ny)
+        assertEquals("2026-11-23 00:00" to "2026-11-30 00:00", range(before))
+        assertEquals(week, HistoryCalendar.next(before, ny))
+        assertEquals("2026-11-16 00:00" to "2026-11-23 00:00", range(HistoryCalendar.shift(week, -2, ny)))
+
+        val month = HistoryCalendar.periodContaining(PeriodKind.LAST_30_DAYS, at("2026-12-06 15:00"), ny, sun)
+        val monthBefore = HistoryCalendar.previous(month, ny)
+        assertEquals("2026-10-08 00:00" to "2026-11-07 00:00", range(monthBefore))
+        assertEquals(month, HistoryCalendar.next(monthBefore, ny))
+        // Back across a year end.
+        assertEquals("2025-12-03 00:00" to "2026-01-02 00:00",
+            range(HistoryCalendar.shift(HistoryCalendar.periodContaining(PeriodKind.LAST_30_DAYS, at("2026-01-31 09:00"), ny, sun), -1, ny)))
+    }
+
+    @Test
+    fun `rolling windows across a DST change start at local midnight`() {
+        // Spring forward Sun 2026-03-08: the window holding it is an hour short.
+        val spring = HistoryCalendar.periodContaining(PeriodKind.LAST_7_DAYS, at("2026-03-10 12:00"), ny, sun)
+        assertEquals("2026-03-04 00:00" to "2026-03-11 00:00", range(spring))
+        assertEquals(7 * 24 - 1, ((spring.endMs - spring.startMs) / 3_600_000L).toInt())
+        assertEquals("2026-02-25 00:00" to "2026-03-04 00:00", range(HistoryCalendar.previous(spring, ny)))
+        // Fall back Sun 2026-11-01: an hour long.
+        val fall = HistoryCalendar.periodContaining(PeriodKind.LAST_7_DAYS, at("2026-11-03 12:00"), ny, sun)
+        assertEquals("2026-10-28 00:00" to "2026-11-04 00:00", range(fall))
+        assertEquals(7 * 24 + 1, ((fall.endMs - fall.startMs) / 3_600_000L).toInt())
+        assertEquals("2026-11-04 00:00" to "2026-11-11 00:00", range(HistoryCalendar.next(fall, ny)))
+        val fall30 = HistoryCalendar.periodContaining(PeriodKind.LAST_30_DAYS, at("2026-11-15 12:00"), ny, sun)
+        assertEquals("2026-10-17 00:00" to "2026-11-16 00:00", range(fall30))
+        assertEquals(fall30.startMs, HistoryCalendar.next(HistoryCalendar.previous(fall30, ny), ny).startMs)
+    }
+
+    @Test
+    fun `rolling windows stay back to back when DST skips or repeats local midnight`() {
+        val havana = TimeZone.getTimeZone("America/Havana")
+        val f = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { timeZone = havana }
+        // 2026-03-08 has no 00:00 in Havana: a window starting that day starts at 01:00.
+        val gap = HistoryCalendar.periodContaining(PeriodKind.LAST_7_DAYS, f.parse("2026-03-14 12:00")!!.time, havana, sun)
+        assertEquals("2026-03-08 01:00" to "2026-03-15 00:00", f.format(gap.startMs) to f.format(gap.endMs))
+        val before = HistoryCalendar.previous(gap, havana)
+        assertEquals(gap.startMs, before.endMs)
+        assertEquals(gap, HistoryCalendar.next(before, havana))
+        assertEquals(before, HistoryCalendar.periodContaining(PeriodKind.LAST_7_DAYS, f.parse("2026-03-07 23:00")!!.time, havana, sun))
+
+        // 2025-11-02 has two midnights (04:00Z and 05:00Z): its window starts at the first one.
+        val firstMidnight = HistoryCalendar.startOfDayKey(20251102, havana)
+        val utc = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+        val firstHour = utc.parse("2025-11-02 04:30")!!.time
+        val ending = HistoryCalendar.periodContaining(PeriodKind.LAST_7_DAYS, firstHour, havana, sun)
+        assertEquals(HistoryCalendar.startOfDayKey(20251027, havana), ending.startMs)
+        assertEquals(HistoryCalendar.startOfDayKey(20251103, havana), ending.endMs)
+        val dayBefore = HistoryCalendar.periodContaining(PeriodKind.LAST_7_DAYS, firstMidnight - 60_000, havana, sun)
+        assertEquals(firstMidnight, dayBefore.endMs)
+        val starting = HistoryCalendar.periodContaining(PeriodKind.LAST_7_DAYS, utc.parse("2025-11-08 17:00")!!.time, havana, sun)
+        assertEquals(firstMidnight, starting.startMs)
+        assertEquals(dayBefore, HistoryCalendar.previous(starting, havana))
+    }
+
+    @Test
+    fun `an anchor maps back to its own period for every kind`() {
+        val now = at("2026-12-06 15:00")
+        for (kind in PeriodKind.values()) {
+            for (steps in listOf(0, -1, -5, -14)) {
+                val p = HistoryCalendar.shift(HistoryCalendar.periodContaining(kind, now, ny, mon), steps, ny)
+                assertEquals(p, HistoryCalendar.periodContaining(kind, HistoryCalendar.anchorOf(p), ny, mon), "$kind $steps")
+            }
+        }
+        assertEquals(PeriodKind.values().filter { it.isRolling }, listOf(PeriodKind.LAST_7_DAYS, PeriodKind.LAST_30_DAYS))
+    }
+
+    @Test
+    fun `same point in the previous rolling window is the same time that many days earlier`() {
+        fun prev(kind: PeriodKind, local: String) = show(HistoryCalendar.samePointInPrevious(kind, at(local), ny))
+        assertEquals("2026-11-29 15:00", prev(PeriodKind.LAST_7_DAYS, "2026-12-06 15:00"))
+        assertEquals("2026-11-06 15:00", prev(PeriodKind.LAST_30_DAYS, "2026-12-06 15:00"))
+        assertEquals("2026-03-03 15:00", prev(PeriodKind.LAST_7_DAYS, "2026-03-10 15:00")) // across DST
+    }
+
     @Test
     fun `stored week start falls back to the region default`() {
         assertEquals(mon, HistoryCalendar.resolveWeekStart(mon))

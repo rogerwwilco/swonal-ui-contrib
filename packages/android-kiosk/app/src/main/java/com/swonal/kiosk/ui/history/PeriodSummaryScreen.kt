@@ -1,6 +1,10 @@
 package com.swonal.kiosk.ui.history
 
 import android.util.Log
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -26,6 +30,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -42,6 +49,8 @@ class PeriodSummaryScreen(private var kind: PeriodKind, private var anchorMs: Lo
         PeriodKind.WEEK -> "Week summary"
         PeriodKind.MONTH -> "Month summary"
         PeriodKind.YEAR -> "Year summary"
+        // Rolling windows are only on the Summary tab; Calendar and Lifetime open calendar periods.
+        PeriodKind.LAST_7_DAYS, PeriodKind.LAST_30_DAYS -> "${kind.rollingDays}-day summary"
     }
 
     /** The last panel shown; Back returns to this same object, so its period and scroll come back too. */
@@ -55,11 +64,12 @@ class PeriodSummaryScreen(private var kind: PeriodKind, private var anchorMs: Lo
 }
 
 /**
- * The body shared by [SummaryTab] and [PeriodSummaryScreen]: optional Week/Month toggle, arrows,
+ * The body shared by [SummaryTab] and [PeriodSummaryScreen]: optional 7 days/30 days/Week/Month toggle, arrows,
  * the period's numbers with their change vs the previous period, sets per muscle group, and the
  * weekly streak. Data loads on Dispatchers.IO; a newer load (or a closed view) drops older results.
  *
- * [anchorMs] is any instant in the period shown; null means "the period holding now".
+ * [anchorMs] is any instant in the period shown (see [HistoryCalendar.anchorOf]); null means "the
+ * period holding now", which for a rolling window is the one ending today.
  * [onChange] reports the kind/anchor the user moved to, so a tab can keep them.
  */
 internal class PeriodSummaryPanel(
@@ -81,8 +91,24 @@ internal class PeriodSummaryPanel(
     /** The week start the shown summary was built with; compared on every emission, so no change is missed. */
     private var loadedWeekStart = 0
 
+    // The state refresh() writes. It must stay above `init`, which calls refresh(): Kotlin runs
+    // initializers in source order, so a property declared below would be unset while init runs
+    // (refreshDue null -> crash) and then reset, undoing the first refresh (InitOrderSourceTest).
+
     /** The period currently displayed on screen; navigation steps relative to this period until refreshed. */
     private var displayedPeriod: HistoryCalendar.Period? = null
+
+    /** Whether the period shown, when it was built, could step forward (it was already over). */
+    private var canGoForwardShown = false
+
+    /**
+     * When the period shown must be reloaded, or null when it never goes stale (a past period).
+     * A flow, so the watcher follows it as the user steps between past and current periods.
+     */
+    private val refreshDue = MutableStateFlow<Long?>(null)
+
+    /** The clock time the period shown was built at. */
+    private var loadedAtMs = 0L
 
     /** The lifter's week start as the repository has it now (sync can change it while History is open). */
     private val weekStart: Int
@@ -91,10 +117,7 @@ internal class PeriodSummaryPanel(
     private val unit: String
         get() = host.repo.uiStateFlow.value.let { ui -> ui.users.firstOrNull { it.id == lifterId }?.weightUnit ?: ui.activeUnit }
 
-    private val controls = LinearLayout(ctx).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-    }
+    private val controls = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
     private val body = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
 
     private val scroller = ScrollView(ctx)
@@ -139,7 +162,10 @@ internal class PeriodSummaryPanel(
                         // Catch a period boundary crossed while stopped/detached without triggering on unchanged weekStart.
                         val nowOnStart = System.currentTimeMillis()
                         val shown = displayedPeriod
-                        if (shown != null && ((anchorMs == null && currentPeriod(nowOnStart) != shown) || (shown.endMs <= nowOnStart && !canGoForwardShown))) {
+                        // Also a date change within the same period while the screen was off: "Dec 1 – 6" on Dec 7.
+                        if (shown != null && ((anchorMs == null && currentPeriod(nowOnStart) != shown) ||
+                                (shown.endMs <= nowOnStart && !canGoForwardShown) || SummaryPanelRules.isStale(shown, loadedAtMs, nowOnStart, tz))
+                        ) {
                             refresh()
                         }
                         launch {
@@ -149,18 +175,8 @@ internal class PeriodSummaryPanel(
                                 .collect { if (it != loadedWeekStart) refresh() }
                         }
                         launch {
-                            while (true) {
-                                val pNow = displayedPeriod ?: break
-                                val nowMs = System.currentTimeMillis()
-                                val waitMs = pNow.endMs - nowMs
-                                if (waitMs <= 0L) break
-                                delay(waitMs.coerceAtMost(60L * 60L * 1000L) + 100L)
-                                val after = System.currentTimeMillis()
-                                val currentShown = displayedPeriod
-                                if (currentShown != null && after >= currentShown.endMs) {
-                                    refresh()
-                                }
-                            }
+                            // Wakes when the shown period's numbers or label go stale (SummaryPanelRules.refreshAt).
+                            SummaryPanelRules.runAtDueTimes(refreshDue, System::currentTimeMillis) { refresh() }
                         }
                     }
                     if (owner != null) owner.repeatOnLifecycle(Lifecycle.State.STARTED) { watch() } else watch()
@@ -174,8 +190,6 @@ internal class PeriodSummaryPanel(
         })
     }
 
-    private var canGoForwardShown = false
-
     private fun currentPeriod(nowMs: Long, ws: Int = weekStart): HistoryCalendar.Period =
         HistoryCalendar.periodContaining(kind, anchorMs ?: nowMs, tz, ws)
 
@@ -186,7 +200,9 @@ internal class PeriodSummaryPanel(
         loadedWeekStart = ws
         val period = currentPeriod(now, ws)
         displayedPeriod = period
-        canGoForwardShown = period.endMs <= now
+        canGoForwardShown = SummaryPanelRules.canGoForward(period, now)
+        loadedAtMs = now
+        refreshDue.value = SummaryPanelRules.refreshAt(period, now, tz)
         renderControls(period, now)
         body.removeAllViews()
         body.addView(mutedText("Loading…", 14f).apply { setPadding(0, host.dp(24), 0, 0) })
@@ -219,65 +235,72 @@ internal class PeriodSummaryPanel(
     private fun step(by: Int) {
         val now = System.currentTimeMillis()
         val base = displayedPeriod ?: currentPeriod(now)
-        val target = HistoryCalendar.shift(base, by, tz)
-        anchorMs = if (now in target) null else target.startMs
+        anchorMs = SummaryPanelRules.anchorAfterStep(base, by, now, tz)
         onChange(kind, anchorMs)
         refresh()
     }
 
     private fun selectKind(k: PeriodKind) {
         if (k == kind) return
-        // Keep roughly the same point in time: the new period holds the old period's start.
         val now = System.currentTimeMillis()
-        val keep = anchorMs?.let { (displayedPeriod ?: currentPeriod(now)).startMs }
+        val shown = displayedPeriod ?: currentPeriod(now)
+        val wasAnchored = anchorMs != null
         kind = k
-        anchorMs = keep?.takeUnless { now in HistoryCalendar.periodContaining(k, it, tz, weekStart) }
+        anchorMs = SummaryPanelRules.anchorAfterKindChange(shown, wasAnchored, k, now, tz, weekStart)
         onChange(kind, anchorMs)
         refresh()
     }
 
     private fun renderControls(period: HistoryCalendar.Period, now: Long) {
         controls.removeAllViews()
+        // Two rows: the four toggle pills share the full width (as the six History tabs above them do),
+        // and the arrows leave the label the rest of its row, wrapping to two lines only if it must.
         if (showKindToggle) {
-            listOf(PeriodKind.WEEK to "Week", PeriodKind.MONTH to "Month").forEach { (k, label) ->
-                controls.addView(pill(label, active = k == kind) { selectKind(k) }.apply {
-                    layoutParams = LinearLayout.LayoutParams(host.dp(104), host.dp(48)).apply { marginEnd = host.dp(8) }
+            val toggle = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+            SummaryPanelRules.TOGGLE.forEachIndexed { i, t ->
+                // One height for all four, so "LAST / 7 Days" and the one-line "Week" line up.
+                toggle.addView(togglePill(t, active = t.kind == kind), LinearLayout.LayoutParams(0, host.dp(56), 1f).apply {
+                    if (i < SummaryPanelRules.TOGGLE.lastIndex) marginEnd = host.dp(8)
                 })
             }
+            controls.addView(toggle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = host.dp(8)
+            })
         }
-        controls.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
-        controls.addView(pill("‹") { step(-1) }.apply {
-            contentDescription = "Previous ${kind.name.lowercase(Locale.US)}"
-            layoutParams = LinearLayout.LayoutParams(host.dp(56), host.dp(48))
-        })
-        controls.addView(TextView(ctx).apply {
-            text = periodLabel(period)
+        val nav = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val noun = SummaryPanelRules.noun(kind)
+        nav.addView(pill("‹") { step(-1) }.apply {
+            contentDescription = "Previous $noun"
+        }, LinearLayout.LayoutParams(host.dp(56), host.dp(48)))
+        nav.addView(TextView(ctx).apply {
+            text = periodLabel(period, now)
             textSize = 17f
             typeface = SwonalFonts.interBlack(ctx)
             setTextColor(p.textPrimary)
             gravity = Gravity.CENTER
-            minWidth = host.dp(220)
+            maxLines = 2
             setPadding(host.dp(12), 0, host.dp(12), 0)
-        })
-        val canGoForward = period.endMs <= now
-        controls.addView(pill("›") { if (canGoForward) step(1) }.apply {
-            contentDescription = "Next ${kind.name.lowercase(Locale.US)}"
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val canGoForward = SummaryPanelRules.canGoForward(period, now)
+        nav.addView(pill("›") { if (canGoForward) step(1) }.apply {
+            contentDescription = "Next $noun"
             isEnabled = canGoForward
             alpha = if (canGoForward) 1f else 0.35f
-            layoutParams = LinearLayout.LayoutParams(host.dp(56), host.dp(48))
-        })
+        }, LinearLayout.LayoutParams(host.dp(56), host.dp(48)))
+        controls.addView(nav, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
     }
 
     private fun renderBody(summary: PeriodSummary, streak: HistoryCalendar.Streak) {
         val cur = summary.current
         val prev = summary.previous
-        val name = periodNoun(summary.period.kind)
-        body.addView(mutedText(
-            if (summary.window.partial) "So far, compared with the same point last $name" else "Compared with the previous $name",
-            13f
-        ).apply { setPadding(0, host.dp(14), 0, host.dp(10)) })
+        val shownKind = summary.period.kind
+        body.addView(mutedText(SummaryPanelRules.comparisonNote(shownKind, summary.window.partial), 13f)
+            .apply { setPadding(0, host.dp(14), 0, host.dp(10)) })
         if (cur.isEmpty) {
-            body.addView(mutedText("No workouts this $name.", 15f).apply { setPadding(0, 0, 0, host.dp(10)) })
+            body.addView(mutedText(SummaryPanelRules.emptyNote(shownKind), 15f).apply { setPadding(0, 0, 0, host.dp(10)) })
         }
 
         val tiles = listOf(
@@ -384,19 +407,28 @@ internal class PeriodSummaryPanel(
         setOnClickListener { onClick() }
     }.also { PressFeedback.attachSingle(it) }
 
+    /** A toggle pill: one line, or a small "LAST" line above "7 Days" for a rolling window. */
+    private fun togglePill(t: SummaryPanelRules.Toggle, active: Boolean): TextView = pill(t.label, active) { selectKind(t.kind) }.apply {
+        val over = t.overline ?: return@apply
+        text = SpannableStringBuilder().apply {
+            append(over)
+            setSpan(RelativeSizeSpan(0.62f), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            // Muted on the plain pill; on the selected (accent) pill the accent text color keeps its contrast.
+            if (!active) setSpan(ForegroundColorSpan(p.textMuted), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            append("\n")
+            append(t.label)
+        }
+        contentDescription = "Last ${t.kind.rollingDays} days"
+    }
+
     private fun mutedText(value: String, size: Float): TextView = TextView(ctx).apply {
         text = value
         textSize = size
         setTextColor(p.textMuted)
     }
 
-    private fun periodLabel(period: HistoryCalendar.Period): String = formatPeriodLabel(period, tz, Locale.getDefault())
-
-    private fun periodNoun(k: PeriodKind) = when (k) {
-        PeriodKind.WEEK -> "week"
-        PeriodKind.MONTH -> "month"
-        PeriodKind.YEAR -> "year"
-    }
+    private fun periodLabel(period: HistoryCalendar.Period, nowMs: Long): String =
+        formatPeriodLabel(period, tz, Locale.getDefault(), nowMs)
 
     private fun weeks(n: Int) = if (n == 1) "1 week" else "$n weeks"
 
@@ -419,21 +451,141 @@ internal class PeriodSummaryPanel(
     }
 }
 
+/** Pure rules for the Summary panel's controls and wording, kept apart from the views for tests. */
+internal object SummaryPanelRules {
+
+    /** A toggle button: [label], with a smaller [overline] on its own line above it when set. */
+    data class Toggle(val kind: PeriodKind, val label: String, val overline: String? = null)
+
+    /** The Summary tab's toggle, left to right. [SummaryTab] opens on the first. */
+    val TOGGLE: List<Toggle> = listOf(
+        Toggle(PeriodKind.LAST_7_DAYS, "7 Days", overline = "LAST"),
+        Toggle(PeriodKind.LAST_30_DAYS, "30 Days", overline = "LAST"),
+        Toggle(PeriodKind.WEEK, "Week"),
+        Toggle(PeriodKind.MONTH, "Month")
+    )
+
+    /**
+     * When a panel showing [shown] at [nowMs] must reload: for a current period, the next local
+     * midnight (its "so far" label and numbers move on a day; a rolling window moves) or its end if
+     * sooner; null for a period already over, which never changes.
+     */
+    fun refreshAt(shown: HistoryCalendar.Period, nowMs: Long, tz: TimeZone): Long? =
+        if (shown.endMs <= nowMs) null else minOf(shown.endMs, HistoryCalendar.startOfNextDay(nowMs, tz))
+
+    /**
+     * Whether a panel that built [shown] at [loadedAtMs] is out of date at [nowMs], e.g. when the
+     * screen starts again after the kiosk slept overnight with History open.
+     */
+    fun isStale(shown: HistoryCalendar.Period, loadedAtMs: Long, nowMs: Long, tz: TimeZone): Boolean =
+        refreshAt(shown, loadedAtMs, tz)?.let { nowMs >= it } ?: false
+
+    /**
+     * Calls [onDue] each time the instant in [due] arrives (by [now]), until cancelled. [onDue] is
+     * expected to set the next instant; null (a past period on screen) waits for one.
+     */
+    suspend fun runAtDueTimes(due: StateFlow<Long?>, now: () -> Long, onDue: () -> Unit) {
+        // collectLatest: a new time (or null) replaces the wait in progress, and the collector never ends.
+        due.collectLatest { at ->
+            if (at == null) return@collectLatest
+            do {
+                // Steps of at most an hour, so a wall-clock change is noticed within the hour.
+                while (true) {
+                    val waitMs = at - now()
+                    if (waitMs <= 0L) break
+                    delay(waitMs.coerceAtMost(60L * 60L * 1000L) + 100L)
+                }
+                onDue()
+                // A StateFlow doesn't re-emit an equal value: if the clock stepped back and onDue set the
+                // same time again, keep waiting for it here. (Otherwise the new value restarts this block.)
+            } while (due.value == at && now() < at)
+        }
+    }
+
+    /** Forward goes no further than the current period (the rolling window ending today). */
+    fun canGoForward(shown: HistoryCalendar.Period, nowMs: Long): Boolean = shown.endMs <= nowMs
+
+    /**
+     * The anchor after stepping [by] periods from [shown]: null (follow the clock) once the target
+     * reaches the current period, so a step forward never lands past the window ending today.
+     */
+    fun anchorAfterStep(shown: HistoryCalendar.Period, by: Int, nowMs: Long, tz: TimeZone): Long? {
+        val target = HistoryCalendar.shift(shown, by, tz)
+        return if (target.endMs > nowMs) null else HistoryCalendar.anchorOf(target)
+    }
+
+    /**
+     * The anchor after switching to [kind] while [shown] is on screen. A current period stays
+     * current. A past one keeps roughly the same point in time: a calendar period holds the old
+     * period's start, except that a rolling window on either side lines up with the old period's
+     * last day (last week -> the 7 days ending last Sunday; a 30-day window -> the month it ends in).
+     */
+    fun anchorAfterKindChange(
+        shown: HistoryCalendar.Period,
+        wasAnchored: Boolean,
+        kind: PeriodKind,
+        nowMs: Long,
+        tz: TimeZone,
+        weekStart: Int
+    ): Long? {
+        if (!wasAnchored) return null
+        val keep = if (kind.isRolling || shown.kind.isRolling) shown.endMs - 1 else shown.startMs
+        return keep.takeUnless { HistoryCalendar.periodContaining(kind, it, tz, weekStart).endMs > nowMs }
+    }
+
+    /** "week", "month", "year", "7 days", for the arrows' descriptions. */
+    fun noun(kind: PeriodKind): String = when (kind) {
+        PeriodKind.WEEK -> "week"
+        PeriodKind.MONTH -> "month"
+        PeriodKind.YEAR -> "year"
+        PeriodKind.LAST_7_DAYS, PeriodKind.LAST_30_DAYS -> "${kind.rollingDays} days"
+    }
+
+    /** The line above the numbers saying what they're compared with. */
+    fun comparisonNote(kind: PeriodKind, partial: Boolean): String = when {
+        kind.isRolling && partial -> "Compared with the ${kind.rollingDays} days before, up to this time of day"
+        kind.isRolling -> "Compared with the ${kind.rollingDays} days before"
+        partial -> "So far, compared with the same point last ${noun(kind)}"
+        else -> "Compared with the previous ${noun(kind)}"
+    }
+
+    fun emptyNote(kind: PeriodKind): String =
+        if (kind.isRolling) "No workouts in these ${kind.rollingDays} days." else "No workouts this ${noun(kind)}."
+}
+
 /**
- * "Nov 30 – Dec 6, 2026", "December 2026" or "2026" in [locale]'s language, always on the Gregorian
- * calendar the periods are computed on (a th_TH device would otherwise label 2026 as 2569).
+ * The period's label in [locale]'s language, always on the Gregorian calendar the periods are
+ * computed on (a th_TH device would otherwise label 2026 as 2569). A past period shows its whole
+ * range: "Nov 23 – Nov 29, 2026", "November 2026", "2026". A current period runs from its start to
+ * today's date, never a date still to come: "This week so far · Dec 6" (began today), "This week so
+ * far · Dec 6 – 9", "This month so far · Dec 1 – 6", "Last 7 days · Nov 30 – Dec 6"; a range
+ * across a year end names both years.
  */
-internal fun formatPeriodLabel(period: HistoryCalendar.Period, tz: TimeZone, locale: Locale): String {
+internal fun formatPeriodLabel(period: HistoryCalendar.Period, tz: TimeZone, locale: Locale, nowMs: Long): String {
     fun fmt(pattern: String, ms: Long) = SimpleDateFormat(pattern, locale).apply {
         calendar = GregorianCalendar(tz, locale)
         timeZone = tz
     }.format(Date(ms))
     val last = period.endMs - 1
+    val current = nowMs in period
+    /** Start through today: "Dec 6", "Dec 1 – 6", "Nov 30 – Dec 6", "Dec 28, 2026 – Jan 3, 2027". */
+    fun soFar(): String {
+        val start = period.startMs
+        return when {
+            fmt("yyyyMMdd", start) == fmt("yyyyMMdd", nowMs) -> fmt("MMM d", start)
+            fmt("yyyyMM", start) == fmt("yyyyMM", nowMs) -> "${fmt("MMM d", start)} – ${fmt("d", nowMs)}"
+            fmt("yyyy", start) == fmt("yyyy", nowMs) -> "${fmt("MMM d", start)} – ${fmt("MMM d", nowMs)}"
+            else -> "${fmt("MMM d, yyyy", start)} – ${fmt("MMM d, yyyy", nowMs)}"
+        }
+    }
+    fun range() =
+        if (fmt("yyyy", period.startMs) == fmt("yyyy", last)) "${fmt("MMM d", period.startMs)} – ${fmt("MMM d, yyyy", last)}"
+        else "${fmt("MMM d, yyyy", period.startMs)} – ${fmt("MMM d, yyyy", last)}"
     return when (period.kind) {
-        PeriodKind.WEEK ->
-            if (fmt("yyyy", period.startMs) == fmt("yyyy", last)) "${fmt("MMM d", period.startMs)} – ${fmt("MMM d, yyyy", last)}"
-            else "${fmt("MMM d, yyyy", period.startMs)} – ${fmt("MMM d, yyyy", last)}"
-        PeriodKind.MONTH -> fmt("MMMM yyyy", period.startMs)
+        PeriodKind.WEEK -> if (current) "This week so far · ${soFar()}" else range()
+        PeriodKind.MONTH -> if (current) "This month so far · ${soFar()}" else fmt("MMMM yyyy", period.startMs)
         PeriodKind.YEAR -> fmt("yyyy", period.startMs)
+        PeriodKind.LAST_7_DAYS, PeriodKind.LAST_30_DAYS ->
+            if (current) "Last ${period.kind.rollingDays} days · ${soFar()}" else range()
     }
 }

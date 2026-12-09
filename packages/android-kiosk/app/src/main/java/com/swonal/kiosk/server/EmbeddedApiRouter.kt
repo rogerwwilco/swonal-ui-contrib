@@ -6,6 +6,8 @@ import com.swonal.kiosk.db.applyPulledSync
 import com.swonal.kiosk.db.exportRestoreBundle
 import com.swonal.kiosk.db.getFriendActivityByEventId
 import com.swonal.kiosk.engine.LocalWorkoutEngine
+import com.swonal.kiosk.heartrate.HeartRateLiveSnapshot
+import com.swonal.kiosk.heartrate.HeartRateZones
 import com.swonal.kiosk.model.AppStateResponse
 import com.swonal.kiosk.model.ArchivedFilter
 import com.swonal.kiosk.model.Exercise
@@ -23,6 +25,7 @@ import com.swonal.kiosk.net.REMOTE_FINISH_WEIGHT_UNKNOWN
 import com.swonal.kiosk.net.REMOTE_START_WEIGHT_ON
 import com.swonal.kiosk.net.REMOTE_START_WEIGHT_UNKNOWN
 import com.swonal.kiosk.net.SwonalRepository
+import com.swonal.kiosk.sync.CloudSyncManager
 import com.swonal.kiosk.util.IsoTime
 import com.swonal.kiosk.util.UrlSecurity
 import fi.iki.elonen.NanoHTTPD.IHTTPSession
@@ -89,10 +92,12 @@ class EmbeddedApiRouter(
             "admin" -> handleAdmin(session, m, segs)
             "daemon" -> handleDaemon(session, m, segs)
             "integrations" -> handleIntegrations(session, m, segs)
+            "heart-rate" -> handleHeartRate(session, m, segs)
             "coach" -> handleCoach(session, m, segs)
             "friends" -> handleFriends(session, m, segs)
             "spotify" -> handleSpotify(session, m, segs, auth)
             "music" -> handleMusic(session, m, segs)
+            "agent-call" -> handleAgentCall(session, m, segs)
             "tls" -> handleTls(m, segs)
             else -> server.jsonError(Status.NOT_FOUND, "Unknown API route: $path")
         }
@@ -170,6 +175,7 @@ class EmbeddedApiRouter(
         val payload = buildJsonObject {
             put("status", "ok")
             put("standalone", true)
+            put("syncProtocolVersion", CloudSyncManager.SYNC_PROTOCOL_VERSION)
             put("daemonConnected", ui.daemonConnected)
             put("sessionState", SwonalJson.encodeToJsonElement(com.swonal.kiosk.model.SharedSessionState.serializer(), engine.getSessionState()))
             put("timestamp", IsoTime.nowIso())
@@ -179,8 +185,59 @@ class EmbeddedApiRouter(
 
     private suspend fun handleState(): Response {
         val daemonOk = repo.uiStateFlow.value.daemonConnected || repo.localDaemon.connected.value
-        val state = engine.getAppState(daemonOk)
+        val state = engine.getAppState(daemonOk).copy(
+            heartRate = repo.freshLiveHeartRate(),
+            experimentalModesEnabled = repo.prefs.experimentalModesEnabled
+        )
         return jsonOk(SwonalJson.encodeToString(AppStateResponse.serializer(), state))
+    }
+
+    private suspend fun handleHeartRate(session: IHTTPSession, m: Method, segs: List<String>): Response {
+        if (segs.size != 2) return server.jsonError(Status.NOT_FOUND, "Not found")
+        if (m == Method.GET) {
+            val userId = engine.getSessionState().activeUserId ?: repo.uiStateFlow.value.activeUser?.id
+            val zones = repo.heartRateZonesForUser(userId)
+            val live = repo.freshLiveHeartRate()
+            val payload = buildJsonObject {
+                if (live != null) {
+                    put("heartRate", SwonalJson.encodeToJsonElement(HeartRateLiveSnapshot.serializer(), live))
+                } else {
+                    put("heartRate", JsonNull)
+                }
+                put("zones", SwonalJson.encodeToJsonElement(HeartRateZones.serializer(), zones))
+            }
+            return jsonOk(SwonalJson.encodeToString(payload))
+        }
+        if (m == Method.POST) {
+            val body = parseJsonBody(session)
+            val rawBpm = body["bpm"]?.jsonPrimitive?.doubleOrNull
+                ?: return server.jsonError(Status.BAD_REQUEST, "bpm (25..250) is required")
+            if (!rawBpm.isFinite() || rawBpm < 25.0 || rawBpm > 250.0) {
+                return server.jsonError(Status.BAD_REQUEST, "bpm must be between 25 and 250")
+            }
+            val bpm = kotlin.math.round(rawBpm).toInt()
+            val source = body["source"]?.jsonPrimitive?.contentOrNull?.trim()?.take(32)?.ifBlank { "api" } ?: "api"
+            val sensorName = body["sensorName"]?.jsonPrimitive?.contentOrNull?.trim()?.take(80)
+            val userId = body["userId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+            val maxHr = body["maxHr"]?.jsonPrimitive?.intOrNull
+            val snapshot = repo.recordHeartRateSample(
+                bpm = bpm,
+                source = source,
+                sensorName = sensorName,
+                explicitUserId = userId,
+                explicitMaxHr = maxHr
+            ) ?: return server.jsonError(Status.BAD_REQUEST, "Invalid heart rate sample")
+            val payload = buildJsonObject {
+                put("ok", true)
+                put("heartRate", SwonalJson.encodeToJsonElement(HeartRateLiveSnapshot.serializer(), snapshot))
+            }
+            return jsonOk(SwonalJson.encodeToString(payload))
+        }
+        if (m == Method.DELETE) {
+            repo.clearLiveHeartRate()
+            return jsonOk("""{"ok":true}""")
+        }
+        return server.jsonError(Status.METHOD_NOT_ALLOWED, "Method not allowed")
     }
 
     private suspend fun handleNetworkInfo(session: IHTTPSession, m: Method, segs: List<String>): Response {
@@ -655,7 +712,9 @@ class EmbeddedApiRouter(
         val repsCompleted = b["repsCompleted"]?.jsonPrimitive?.intOrNull
             ?: throw IllegalArgumentException("Missing repsCompleted")
         val rpe = b["rpe"]?.jsonPrimitive?.doubleOrNull
-        val restSeconds = b["restSeconds"]?.jsonPrimitive?.intOrNull ?: 60
+        // Absent (a Free Lift set from the Companion) = the lifter's Default Rest; their rest timer
+        // setting can also turn it off (see LocalWorkoutEngine.logSet).
+        val restSeconds = (b["restSeconds"] as? JsonPrimitive)?.intOrNull
         // Logged like the kiosk's own sets (one at a time, under logSetMutex), and scoped to what the
         // kiosk shows. On its own it never disengages, advances or changes the exercise. Only if this
         // is the set shown does it end that set (held reps and the board's rep counter reset,
@@ -767,6 +826,25 @@ class EmbeddedApiRouter(
                     put("restoredUsers", bundle.users.size)
                     put("restoredTemplates", bundle.templates.size)
                     put("restoredSessions", bundle.sessions.size)
+                }))
+            }
+        }
+        if (action == "experimental-modes") {
+            if (m == Method.GET) {
+                return jsonOk(SwonalJson.encodeToString(buildJsonObject {
+                    put("enabled", repo.prefs.experimentalModesEnabled)
+                }))
+            }
+            if (m == Method.POST) {
+                val b = parseJsonBody(session)
+                val enabled = b["enabled"]?.jsonPrimitive?.booleanOrNull
+                    ?: throw IllegalArgumentException("enabled boolean is required")
+                if (!repo.setExperimentalModesEnabled(enabled)) {
+                    return server.jsonError(Status.FORBIDDEN, "Kiosk is locked")
+                }
+                return jsonOk(SwonalJson.encodeToString(buildJsonObject {
+                    put("ok", true)
+                    put("enabled", enabled)
                 }))
             }
         }
@@ -888,7 +966,7 @@ class EmbeddedApiRouter(
             }
             m == Method.POST && segs.getOrNull(2) == "config" -> {
                 val b = parseJsonBody(session)
-                val cfg = repo.localAiCoach.setConfig(
+                val cfg = repo.updateCoachConfig(
                     provider = b["provider"]?.jsonPrimitive?.contentOrNull,
                     model = b["model"]?.jsonPrimitive?.contentOrNull,
                     apiKey = b["apiKey"]?.jsonPrimitive?.contentOrNull,
@@ -1254,6 +1332,58 @@ class EmbeddedApiRouter(
                 }
             }
             else -> server.jsonError(Status.NOT_FOUND, "Music route not found")
+        }
+    }
+
+    private suspend fun handleAgentCall(session: IHTTPSession, m: Method, segs: List<String>): Response {
+        val sub = segs.getOrNull(2).orEmpty()
+        val store = repo.agentCallConfigStore
+        fun toPublicJson(cfg: com.swonal.kiosk.agent.PublicAgentCallConfig): String =
+            SwonalJson.encodeToString(
+                buildJsonObject {
+                    put("backend", cfg.backend.wireId)
+                    put("hermesBaseUrl", cfg.hermesBaseUrl)
+                    put("hasToken", cfg.hasToken)
+                    cfg.tokenHint?.let { put("tokenHint", it) }
+                    put("hermesSessionId", cfg.hermesSessionId)
+                    put("ttsMode", cfg.ttsMode)
+                    put("handsFree", cfg.handsFree)
+                    put("injectWorkoutContext", cfg.injectWorkoutContext)
+                    put("isConfigured", cfg.isConfigured)
+                }
+            )
+        return when {
+            sub == "config" && m == Method.GET -> {
+                jsonOk(toPublicJson(store.getPublicConfig()))
+            }
+            sub == "config" && m == Method.POST -> {
+                val b = parseJsonBody(session)
+                val updated = store.saveConfig(
+                    backend = b["backend"]?.jsonPrimitive?.contentOrNull,
+                    hermesBaseUrl = b["hermesBaseUrl"]?.jsonPrimitive?.contentOrNull,
+                    hermesToken = b["hermesToken"]?.jsonPrimitive?.contentOrNull,
+                    clearToken = b["clearToken"]?.jsonPrimitive?.booleanOrNull == true,
+                    hermesSessionId = b["hermesSessionId"]?.jsonPrimitive?.contentOrNull,
+                    ttsMode = b["ttsMode"]?.jsonPrimitive?.contentOrNull,
+                    handsFree = b["handsFree"]?.jsonPrimitive?.booleanOrNull,
+                    injectWorkoutContext = b["injectWorkoutContext"]?.jsonPrimitive?.booleanOrNull
+                )
+                jsonOk(toPublicJson(updated))
+            }
+            sub == "test" && m == Method.POST -> {
+                val resolved = store.getResolvedConfig()
+                val (ok, msg) = com.swonal.kiosk.agent.HermesConduitTransport(repo.tlsConfig)
+                    .testConnection(resolved)
+                jsonOk(
+                    SwonalJson.encodeToString(
+                        buildJsonObject {
+                            put("ok", ok)
+                            put("message", msg)
+                        }
+                    )
+                )
+            }
+            else -> server.jsonError(Status.NOT_FOUND, "Agent call route not found")
         }
     }
 }

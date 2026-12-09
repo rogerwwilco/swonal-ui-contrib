@@ -18,6 +18,10 @@
     ".": {
       "extra-files": [
         {
+          "type": "generic",
+          "path": "version.properties"
+        },
+        {
           "type": "json",
           "path": "packages/server-app/package.json",
           "jsonpath": "$.version"

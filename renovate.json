@@ -1,0 +1,61 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "schedule:weekly",
+    ":semanticCommits",
+    ":semanticCommitTypeAll(chore)"
+  ],
+  "timezone": "America/Denver",
+  "labels": ["dependencies"],
+  "prConcurrentLimit": 6,
+  "prHourlyLimit": 2,
+  "packageRules": [
+    {
+      "description": "Group non-major GitHub Actions updates",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["minor", "patch", "digest"],
+      "groupName": "GitHub Actions"
+    },
+    {
+      "description": "Group non-major server-app npm updates",
+      "matchManagers": ["npm"],
+      "matchFileNames": ["packages/server-app/**"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "server-app npm dependencies"
+    },
+    {
+      "description": "Group non-major tonal-daemon Python updates",
+      "matchManagers": ["pep621"],
+      "matchFileNames": ["packages/tonal-daemon/**"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "tonal-daemon Python dependencies"
+    },
+    {
+      "description": "Group non-major Android Kiosk Gradle updates (keep API 23 compatibility verified by CI)",
+      "matchManagers": ["gradle"],
+      "matchFileNames": ["packages/android-kiosk/**"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "android-kiosk Gradle dependencies"
+    },
+    {
+      "description": "Group non-major Wear & Mobile Companion Gradle updates",
+      "matchManagers": ["gradle"],
+      "matchFileNames": ["packages/wear-companion/**"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "wear-companion Gradle dependencies"
+    },
+    {
+      "description": "Keep GeckoView updates isolated for careful Android 6.0 (API 23) testing",
+      "matchManagers": ["gradle"],
+      "matchPackagePatterns": ["^org\\.mozilla\\.geckoview"],
+      "groupName": "GeckoView ESR"
+    },
+    {
+      "description": "Group Docker base image patch/minor updates",
+      "matchManagers": ["dockerfile"],
+      "matchUpdateTypes": ["minor", "patch", "digest"],
+      "groupName": "Docker base images"
+    }
+  ]
+}

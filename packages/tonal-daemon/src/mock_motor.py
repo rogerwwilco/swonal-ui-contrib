@@ -117,6 +117,34 @@ class MockMotorSimulator:
             # Dynamic peak-strength curve adding resistance through mid-ROM
             peak_curve = math.sin(extension * math.pi)
             applied = target_weight_lb * (1.0 + peak_curve * (min(60, modifier_pct) / 100.0))
+        elif profile_mode == "bell_eccentric":
+            mod = min(60, modifier_pct) / 100.0
+            curve = math.sin(extension * math.pi)
+            ecc_boost = 1.0 if vel < 0 else 0.65
+            applied = target_weight_lb * (1.0 + curve * mod * ecc_boost)
+        elif profile_mode == "reverse_chains":
+            mod = min(60, modifier_pct) / 100.0
+            applied = target_weight_lb * (1.0 + (1.0 - extension) * mod)
+        elif profile_mode == "reverse_chains_eccentric":
+            mod = min(60, modifier_pct) / 100.0
+            ecc_boost = 1.0 if vel < 0 else 0.65
+            applied = target_weight_lb * (1.0 + (1.0 - extension) * mod * ecc_boost)
+        elif profile_mode == "chains_eccentric":
+            mod = min(60, modifier_pct) / 100.0
+            ecc_boost = 1.0 if vel < 0 else 0.65
+            applied = target_weight_lb * (1.0 + extension * mod * ecc_boost)
+        elif profile_mode == "quadratic_eccentric":
+            mod = min(60, modifier_pct) / 100.0
+            ecc_boost = 1.0 if vel < 0 else 0.65
+            applied = target_weight_lb * (1.0 + (extension * extension) * mod * ecc_boost)
+        elif profile_mode == "perturbation":
+            mod = min(60, modifier_pct) / 100.0
+            osc = (math.sin(self.sim_time * 12.566) + 1.0) * 0.5
+            applied = target_weight_lb * (1.0 + osc * mod)
+        elif profile_mode == "eccentric_reduction":
+            mod = min(60, modifier_pct) / 100.0
+            if vel < 0:
+                applied = max(self.min_weight, target_weight_lb * max(0.4, 1.0 - mod))
 
         applied = min(self.max_weight, max(self.min_weight, applied))
 

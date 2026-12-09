@@ -52,6 +52,9 @@ export async function seedDatabase(
   for (const { e, id } of builtIns) exerciseMap.set(e.name, id);
 
   // Upsert Household Profiles: Alex & Taylor
+  // Stamp demo seed profiles with epoch 0 so any real edit/rename/deletion on a Tonal tablet
+  // always wins Last-Write-Wins sync over a freshly seeded server database.
+  const seedEpoch = new Date(0);
   const alex = await prisma.user.upsert({
     where: { id: DEFAULT_USERS.USER_ONE_ID },
     update: {},
@@ -63,6 +66,7 @@ export async function seedDatabase(
       themeMode: 'dark',
       accentColor: '#FF007A',
       weightUnit: 'LB',
+      updatedAt: seedEpoch,
     },
   });
 
@@ -77,6 +81,7 @@ export async function seedDatabase(
       themeMode: 'dark',
       accentColor: '#00F0FF',
       weightUnit: 'LB',
+      updatedAt: seedEpoch,
     },
   });
 

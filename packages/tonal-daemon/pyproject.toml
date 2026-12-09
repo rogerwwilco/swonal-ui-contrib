@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tonal-daemon"
-version = "2.21.0"
+version = "2.29.0"
 description = "Hardware daemon and serial bridge for Tonal V1 motor controller"
 requires-python = ">=3.8"
 dependencies = [

@@ -31,3 +31,12 @@ export function setPlanForStep(step: RoutineStep | null | undefined, exerciseId:
     stepIndex: step.stepIndex,
   };
 }
+
+/**
+ * The rest field of a logged set: the current routine step's rest. None in a free lift, so the
+ * field is left out and the receiver picks the rest: the kiosk uses the lifter's Default Rest (or
+ * none while their rest timer is Off), and server-app's set route its 60 s default.
+ */
+export function restFieldForStep(step: RoutineStep | null | undefined): { restSeconds?: number } {
+  return step ? { restSeconds: step.restSeconds } : {};
+}

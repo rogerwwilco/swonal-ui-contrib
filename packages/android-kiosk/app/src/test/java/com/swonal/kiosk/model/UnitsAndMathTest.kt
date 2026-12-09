@@ -259,4 +259,29 @@ class UnitsAndMathTest {
         assertEquals(25.0, Units.calculateDynamicAddedWeightLb(100.0, "eccentric", 25), 0.001)
         assertEquals(0.0, Units.calculateDynamicAddedWeightLb(100.0, "spotter", 25), 0.001)
     }
+
+    @Test
+    fun `experimental firmware ROM modes are identified and capped at 60 percent`() {
+        val experimental = listOf(
+            "bell_eccentric",
+            "reverse_chains_eccentric",
+            "chains_eccentric",
+            "quadratic_eccentric",
+            "perturbation",
+            "reverse_chains",
+            "eccentric_reduction"
+        )
+        assertEquals(experimental.toSet(), Units.EXPERIMENTAL_DYNAMIC_MODES)
+        experimental.forEach { mode ->
+            assertTrue(Units.isExperimentalMode(mode))
+            assertTrue(Units.modeSupportsModifier(mode))
+            assertEquals(25, Units.dynamicModeDefaultPct(mode))
+            assertEquals(60, Units.effectiveModifierPct(mode, 90))
+            assertEquals(5, Units.clampModifierPctForMode(mode, 1))
+            assertEquals(60, Units.clampModifierPctForMode(mode, 90))
+            assertEquals(125.0, Units.clampWeightForDynamicMode(180.0, mode, 60), 0.001)
+        }
+        assertFalse(Units.isExperimentalMode("standard"))
+        assertFalse(Units.isExperimentalMode("smart_flex"))
+    }
 }

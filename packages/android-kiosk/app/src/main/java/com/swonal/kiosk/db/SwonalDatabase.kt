@@ -19,6 +19,7 @@ import com.swonal.kiosk.model.ExercisePref
 import com.swonal.kiosk.model.PersonalRecord
 import com.swonal.kiosk.model.QueuedWorkoutPayload
 import com.swonal.kiosk.model.ArchivedFilter
+import com.swonal.kiosk.model.RoutineCopy
 import com.swonal.kiosk.model.RoutineListOrder
 import com.swonal.kiosk.model.RoutineSort
 import com.swonal.kiosk.model.SessionTemplateSummary
@@ -31,6 +32,7 @@ import com.swonal.kiosk.model.SwonalJson
 import com.swonal.kiosk.model.UnknownExerciseException
 import com.swonal.kiosk.model.User
 import com.swonal.kiosk.model.WorkoutBlock
+import com.swonal.kiosk.heartrate.HeartRateSummary
 import com.swonal.kiosk.model.WorkoutSession
 import com.swonal.kiosk.model.WorkoutTemplate
 import com.swonal.kiosk.util.IsoTime
@@ -76,6 +78,10 @@ class SwonalDatabase(
     @Volatile
     internal var beforePreparedDiscardForTest: (() -> Unit)? = null
 
+    /** Test hook: runs in historyLifetime and historyYearInReview after the workouts are read, before the rest. */
+    @Volatile
+    internal var afterLifetimeWorkoutsForTest: (() -> Unit)? = null
+
     /** Test hook: runs inside [markSessionDirty]'s transaction, before its UPDATE. */
     @Volatile
     internal var beforeMarkSessionDirtyForTest: (() -> Unit)? = null
@@ -91,6 +97,21 @@ class SwonalDatabase(
     /** Test hook: runs with each connection [ensureOpenUnlocked] opens, before it's set up. */
     @Volatile
     internal var afterDriverOpenForTest: ((SQLiteConnection) -> Unit)? = null
+
+    /**
+     * Test hook: runs in each award read (db/achievements) after its reads, on the reading thread still
+     * holding [dbMutex] (so it must not take the lock itself).
+     */
+    @Volatile
+    internal var afterAwardReadsForTest: (() -> Unit)? = null
+
+    /**
+     * Test hook: runs in `awardsFor` (db/achievements) only, on the reading thread holding [dbMutex],
+     * after the PR replay and the exercise read and before the lifter's own reads (so it must not take
+     * the lock itself).
+     */
+    @Volatile
+    internal var beforeAwardLifterReadForTest: (() -> Unit)? = null
 
     @Volatile
     private var conn: SQLiteConnection? = null
@@ -259,6 +280,7 @@ class SwonalDatabase(
         )
         // Existing installs: 1 = a prepared start not yet admitted (see createSession).
         ensureColumnUnlocked(c, "workout_sessions", "prepared", "INTEGER NOT NULL DEFAULT 0")
+        ensureColumnUnlocked(c, "workout_sessions", "heart_rate_summary_json", "TEXT")
         c.execSQL(
             """
             CREATE TABLE IF NOT EXISTS set_logs (
@@ -1263,6 +1285,25 @@ class SwonalDatabase(
         val blocksJson = SwonalJson.encodeToString(finalBlocks)
         val cleanDays = scheduleDays.filter { it in 0..6 }.distinct().sorted()
         val daysJson = SwonalJson.encodeToString(cleanDays)
+        insertTemplateUnlocked(c, id, userId, name, description, blocksJson, daysJson, nowMs, nowIso)
+        WorkoutTemplate(id, userId, name, description, blocksJson, finalBlocks, cleanDays, nowIso, nowIso)
+    }
+
+    /**
+     * Inserts a new routine row as given, marked for sync (`dirty_sync = 1`), not archived. Callers
+     * have already validated it; [blocksJson] and [daysJson] are stored as they are.
+     */
+    private fun insertTemplateUnlocked(
+        c: SQLiteConnection,
+        id: String,
+        userId: String,
+        name: String,
+        description: String?,
+        blocksJson: String,
+        daysJson: String,
+        nowMs: Long,
+        nowIso: String
+    ) {
         c.prepare(
             """
             INSERT INTO workout_templates(
@@ -1281,8 +1322,44 @@ class SwonalDatabase(
             s.bindLong(9, nowMs)
             s.step()
         }
-        WorkoutTemplate(id, userId, name, description, blocksJson, finalBlocks, cleanDays, nowIso, nowIso)
     }
+
+    /**
+     * Copies a live routine (archived or not) to the lifter [targetUserId], or duplicates it when
+     * that is its own lifter. The copy is a new routine: the same name ([RoutineCopy.copyName] adds
+     * [RoutineCopy.DUPLICATE_SUFFIX] for a duplicate and shortens a name past the sync limit) and
+     * description, and `blocks_json` stored verbatim, so weights (canonical lb), modes, accessories
+     * and AUTO flags are unchanged whatever the target lifter's unit. It is not scheduled, not
+     * archived, has no history, and is marked for sync. Everything is checked and inserted in one
+     * transaction.
+     *
+     * Null (nothing inserted) when the routine is missing or deleted, or the target lifter is.
+     * Throws [IllegalArgumentException] when the routine has no steps (no block with an exercise in
+     * it, or blocks that can't be read), and [UnknownExerciseException] when a step uses a missing
+     * or deleted exercise.
+     */
+    suspend fun copyTemplate(templateId: String, targetUserId: String): WorkoutTemplate? = withTx { c ->
+        val source = liveTemplateUnlocked(c, templateId) ?: return@withTx null
+        if (!liveUserExistsUnlocked(c, targetUserId)) return@withTx null
+        // readTemplateFromRow decodes unreadable blocks_json as no blocks.
+        require(source.blocks.any { it.items.isNotEmpty() }) { "Routine has no steps to copy" }
+        requireKnownExercisesUnlocked(c, source.blocks)
+        val id = UUID.randomUUID().toString()
+        val name = RoutineCopy.copyName(source.name, sameLifter = targetUserId == source.userId)
+        val nowMs = System.currentTimeMillis()
+        val nowIso = IsoTime.formatUtc(nowMs)
+        // No schedule, encoded as createTemplate stores an empty one.
+        val noDaysJson = SwonalJson.encodeToString(emptyList<Int>())
+        insertTemplateUnlocked(c, id, targetUserId, name, source.description, source.blocksJson, noDaysJson, nowMs, nowIso)
+        WorkoutTemplate(id, targetUserId, name, source.description, source.blocksJson, source.blocks, emptyList(), nowIso, nowIso)
+    }
+
+    /** Whether [userId] is a lifter that isn't deleted. */
+    private fun liveUserExistsUnlocked(c: SQLiteConnection, userId: String): Boolean =
+        c.prepare("SELECT 1 FROM users WHERE id = ? AND deleted_at_ms IS NULL").useStmt { s ->
+            s.bindText(1, userId)
+            s.step()
+        }
 
     suspend fun updateTemplate(
         templateId: String,
@@ -1504,7 +1581,7 @@ class SwonalDatabase(
         val sql = buildString {
             append(
                 """
-                SELECT ws.id, ws.user_id, ws.template_id, ws.started_at, ws.completed_at, $LIVE_SESSION_VOLUME_SQL, wt.name
+                SELECT ws.id, ws.user_id, ws.template_id, ws.started_at, ws.completed_at, $LIVE_SESSION_VOLUME_SQL, wt.name, ws.heart_rate_summary_json
                 FROM workout_sessions ws
                 LEFT JOIN workout_templates wt ON wt.id = ws.template_id
                 """.trimIndent()
@@ -1527,6 +1604,9 @@ class SwonalDatabase(
                 val completedAt = getNullableText(s, 4)
                 val totalVol = s.getDouble(5)
                 val tplName = getNullableText(s, 6)
+                val hrSummary = getNullableText(s, 7)?.let {
+                    runCatching { SwonalJson.decodeFromString<HeartRateSummary>(it) }.getOrNull()
+                }
                 rows += WorkoutSession(
                     id = sessId,
                     userId = uid,
@@ -1535,7 +1615,8 @@ class SwonalDatabase(
                     completedAt = completedAt,
                     totalVolume = totalVol,
                     template = tplName?.let { SessionTemplateSummary(it) },
-                    setLogs = emptyList()
+                    setLogs = emptyList(),
+                    heartRateSummary = hrSummary
                 )
             }
         }
@@ -1556,7 +1637,7 @@ class SwonalDatabase(
     suspend fun getSessionWithLogs(sessionId: String): WorkoutSession? = withDb { c ->
         val sess = c.prepare(
             """
-            SELECT ws.id, ws.user_id, ws.template_id, ws.started_at, ws.completed_at, $LIVE_SESSION_VOLUME_SQL, wt.name
+            SELECT ws.id, ws.user_id, ws.template_id, ws.started_at, ws.completed_at, $LIVE_SESSION_VOLUME_SQL, wt.name, ws.heart_rate_summary_json
             FROM workout_sessions ws
             LEFT JOIN workout_templates wt ON wt.id = ws.template_id
             WHERE ws.id = ? AND ws.deleted_at_ms IS NULL
@@ -1565,6 +1646,9 @@ class SwonalDatabase(
             s.bindText(1, sessionId)
             if (s.step()) {
                 val tplName = getNullableText(s, 6)
+                val hrSummary = getNullableText(s, 7)?.let {
+                    runCatching { SwonalJson.decodeFromString<HeartRateSummary>(it) }.getOrNull()
+                }
                 WorkoutSession(
                     id = s.getText(0),
                     userId = s.getText(1),
@@ -1573,7 +1657,8 @@ class SwonalDatabase(
                     completedAt = getNullableText(s, 4),
                     totalVolume = s.getDouble(5),
                     template = tplName?.let { SessionTemplateSummary(it) },
-                    setLogs = emptyList()
+                    setLogs = emptyList(),
+                    heartRateSummary = hrSummary
                 )
             } else {
                 null
@@ -1865,6 +1950,7 @@ class SwonalDatabase(
     suspend fun markSessionCompleted(
         sessionId: String,
         keepLive: Boolean = false,
+        heartRate: Pair<String, HeartRateSummary>? = null,
         onCommitted: () -> Unit = {}
     ): WorkoutSession? = withTx(afterCommit = { if (it != null) onCommitted() }) { c ->
         // Only while it is unfinished: once another finish (a phone's) completed it, it is no longer
@@ -1887,7 +1973,7 @@ class SwonalDatabase(
         }
         val row = c.prepare(
             """
-            SELECT ws.id, ws.user_id, ws.template_id, ws.started_at, ws.completed_at, $LIVE_SESSION_VOLUME_SQL, wt.name
+            SELECT ws.id, ws.user_id, ws.template_id, ws.started_at, ws.completed_at, $LIVE_SESSION_VOLUME_SQL, wt.name, ws.heart_rate_summary_json
             FROM workout_sessions ws
             LEFT JOIN workout_templates wt ON wt.id = ws.template_id
             WHERE ws.id = ? AND ws.deleted_at_ms IS NULL
@@ -1896,6 +1982,9 @@ class SwonalDatabase(
             s.bindText(1, sessionId)
             if (s.step()) {
                 val tplName = getNullableText(s, 6)
+                val existingHr = getNullableText(s, 7)?.let {
+                    runCatching { SwonalJson.decodeFromString<HeartRateSummary>(it) }.getOrNull()
+                }
                 WorkoutSession(
                     id = s.getText(0),
                     userId = s.getText(1),
@@ -1904,13 +1993,27 @@ class SwonalDatabase(
                     completedAt = getNullableText(s, 4),
                     totalVolume = s.getDouble(5),
                     template = tplName?.let { SessionTemplateSummary(it) },
-                    setLogs = emptyList()
+                    setLogs = emptyList(),
+                    heartRateSummary = existingHr
                 )
             } else {
                 null
             }
         } ?: return@withTx null
-        row.copy(setLogs = listSetLogsForSessionUnlocked(c, sessionId))
+        var finalSummary = row.heartRateSummary
+        if (finalSummary == null && heartRate != null && heartRate.first == row.userId) {
+            val encoded = SwonalJson.encodeToString(heartRate.second)
+            c.prepare(
+                "UPDATE workout_sessions SET heart_rate_summary_json = ?, updated_at_ms = MAX(?, updated_at_ms), dirty_sync = 1 WHERE id = ?"
+            ).useStmt { s ->
+                s.bindText(1, encoded)
+                s.bindLong(2, nowMs)
+                s.bindText(3, sessionId)
+                s.step()
+            }
+            finalSummary = heartRate.second
+        }
+        row.copy(setLogs = listSetLogsForSessionUnlocked(c, sessionId), heartRateSummary = finalSummary)
     }
 
     /**

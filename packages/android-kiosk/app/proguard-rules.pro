@@ -35,6 +35,13 @@
 -keepclasseswithmembers class com.swonal.kiosk.engine.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+-keep,includedescriptorclasses class com.swonal.kiosk.agent.**$$serializer { *; }
+-keepclassmembers class com.swonal.kiosk.agent.** {
+    *** Companion;
+}
+-keepclasseswithmembers class com.swonal.kiosk.agent.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
 -keep,includedescriptorclasses class com.swonal.kiosk.music.**$$serializer { *; }
 -keepclassmembers class com.swonal.kiosk.music.** {
     *** Companion;
@@ -61,6 +68,13 @@
     *** Companion;
 }
 -keepclasseswithmembers class com.swonal.kiosk.server.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keep,includedescriptorclasses class com.swonal.kiosk.heartrate.**$$serializer { *; }
+-keepclassmembers class com.swonal.kiosk.heartrate.** {
+    *** Companion;
+}
+-keepclasseswithmembers class com.swonal.kiosk.heartrate.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
 

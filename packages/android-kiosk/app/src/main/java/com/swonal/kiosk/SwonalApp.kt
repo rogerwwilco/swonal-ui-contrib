@@ -28,7 +28,10 @@ class SwonalApp : Application(), ImageLoaderFactory {
         private set
     var embeddedHttpsServer: com.swonal.kiosk.server.EmbeddedSwonalServer? = null
         private set
+    private var nsdAdvertiser: com.swonal.kiosk.server.SwonalNsdAdvertiser? = null
     lateinit var localTlsCertManager: com.swonal.kiosk.server.LocalTlsCertManager
+        private set
+    lateinit var bleHeartRateMonitor: com.swonal.kiosk.heartrate.BleHeartRateMonitor
         private set
 
     override fun onCreate() {
@@ -59,6 +62,27 @@ class SwonalApp : Application(), ImageLoaderFactory {
             seedCatalogJson = readAsset("seed/seed_catalog.json"),
             exerciseCatalogJson = readAsset(com.swonal.kiosk.db.ExerciseCatalog.ASSET_PATH),
             exerciseLegacySeedJson = readAsset(com.swonal.kiosk.db.ExerciseCatalog.LEGACY_ASSET_PATH)
+        )
+        bleHeartRateMonitor = com.swonal.kiosk.heartrate.BleHeartRateMonitor(
+            context = this,
+            onSample = { bpm, elapsedMs, sensorName, ownerUserId ->
+                repository.recordHeartRateSample(
+                    bpm = bpm,
+                    elapsedMs = elapsedMs,
+                    source = "ble",
+                    sensorName = sensorName,
+                    explicitUserId = ownerUserId
+                )
+            },
+            onGap = { repository.clearLiveHeartRate(sourceFilter = "ble") },
+            onConnected = { address, name, ownerUserId ->
+                val uid = ownerUserId?.takeIf { it.isNotBlank() }
+                    ?: repository.uiStateFlow.value.activeUser?.id
+                    ?: repository.localEngine.getSessionState().activeUserId
+                if (!uid.isNullOrBlank()) {
+                    prefs.setHeartRateSensor(uid, address, name)
+                }
+            }
         )
         startEmbeddedCompanionServer()
 
@@ -138,6 +162,10 @@ class SwonalApp : Application(), ImageLoaderFactory {
                 primary.listeningPort,
                 com.swonal.kiosk.server.EmbeddedSwonalServer.discoverLanIpv4s()
             )
+            nsdAdvertiser?.stop()
+            nsdAdvertiser = com.swonal.kiosk.server.SwonalNsdAdvertiser(this).also {
+                it.start(primary.listeningPort)
+            }
         }
         if (prefs.localHttpsEnabled) {
             reconfigureLocalHttps(true)

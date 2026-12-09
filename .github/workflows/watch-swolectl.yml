@@ -1,0 +1,75 @@
+name: Watch Upstream swolectl
+
+on:
+  schedule:
+    # Check weekly on Mondays at 14:00 UTC
+    - cron: '0 14 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check d4l3k/swolectl main against UPSTREAM_COMMIT
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REPO: d4l3k/swolectl
+          PIN_FILE: packages/tonal-daemon/swolectl/UPSTREAM_COMMIT
+        run: |
+          set -euo pipefail
+
+          PINNED_SHA="$(tr -d '[:space:]' < "$PIN_FILE")"
+          if ! [[ "$PINNED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid SHA in $PIN_FILE: '$PINNED_SHA'"
+            exit 1
+          fi
+
+          LATEST_SHA="$(gh api "repos/${UPSTREAM_REPO}/commits/main" --jq '.sha')"
+          echo "Pinned upstream SHA: $PINNED_SHA"
+          echo "Latest upstream SHA: $LATEST_SHA"
+
+          if [ "$PINNED_SHA" = "$LATEST_SHA" ]; then
+            echo "Vendored swolectl is up to date with ${UPSTREAM_REPO}@${LATEST_SHA:0:7}."
+            exit 0
+          fi
+
+          COMPARE_JSON="$(gh api "repos/${UPSTREAM_REPO}/compare/${PINNED_SHA}...${LATEST_SHA}")"
+          AHEAD_BY="$(printf '%s' "$COMPARE_JSON" | jq -r '.ahead_by')"
+          COMMIT_LINES="$(printf '%s' "$COMPARE_JSON" | jq -r '.commits[] | "- [`\(.sha[0:7])`](\(.html_url)) \(.commit.message | split("\n")[0])"')"
+          COMPARE_URL="https://github.com/${UPSTREAM_REPO}/compare/${PINNED_SHA:0:7}...${LATEST_SHA:0:7}"
+
+          ISSUE_TITLE="chore(daemon): upstream swolectl updates available"
+          ISSUE_BODY="$(cat <<EOF
+          Upstream [\`${UPSTREAM_REPO}\`](https://github.com/${UPSTREAM_REPO}) has **${AHEAD_BY}** new commit(s) on \`main\` since our vendored pin (\`${PINNED_SHA:0:7}\`).
+
+          - **Pinned SHA:** \`${PINNED_SHA}\`
+          - **Latest upstream SHA:** \`${LATEST_SHA}\`
+          - **Diff:** ${COMPARE_URL}
+
+          ### New Upstream Commits
+          ${COMMIT_LINES}
+
+          ### Porting & Verification Checklist
+          - [ ] Review upstream diff for motor safety, firmware guard, or protocol changes
+          - [ ] Port relevant changes into \`packages/tonal-daemon/swolectl/\` preserving Python 3.8 compatibility (no \`slots=True\`, keep \`from __future__ import annotations\` and \`StrEnum\` fallback)
+          - [ ] Verify \`packages/tonal-daemon/src/motor_bridge.py\` compatibility (including already-active daemon restarts)
+          - [ ] Update \`packages/tonal-daemon/swolectl/UPSTREAM_COMMIT\` to \`${LATEST_SHA}\`
+          - [ ] Run \`cd packages/tonal-daemon && ruff check src tests && pytest -q\`
+          EOF
+          )"
+
+          EXISTING_NUM="$(gh issue list --state open --search "in:title \"${ISSUE_TITLE}\"" --json number,title --jq ".[] | select(.title == \"${ISSUE_TITLE}\") | .number" | head -n 1)"
+          if [ -n "$EXISTING_NUM" ]; then
+            echo "Updating existing tracking issue #${EXISTING_NUM}"
+            gh issue edit "$EXISTING_NUM" --body "$ISSUE_BODY"
+          else
+            echo "Creating new tracking issue"
+            gh issue create --title "$ISSUE_TITLE" --body "$ISSUE_BODY"
+          fi

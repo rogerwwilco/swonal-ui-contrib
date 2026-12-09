@@ -3,6 +3,8 @@ import {
   AccessoryType,
   DynamicMode,
   Exercise,
+  HeartRateLive,
+  modeSupportsModifier,
   MusicDevice,
   MusicPlaybackState,
   MusicPlaylist,
@@ -43,7 +45,7 @@ import { nextFreeLiftExercise } from '../utils/freeLiftNavigation';
 import { findMissingExerciseId } from '../utils/missingExercise';
 import { endOfSetCueDelayMs, type LoggedSetMark, repCueFor, repCueTarget } from '../utils/repCues';
 import { applyCompletedSession } from '../utils/routineList';
-import { setPlanForStep } from '../utils/setPlan';
+import { restFieldForStep, setPlanForStep } from '../utils/setPlan';
 import {
   finishFailedNotice,
   FINISH_UNREACHABLE,
@@ -242,6 +244,7 @@ const STEP_LOAD_ID_PREFIX = Math.random().toString(36).slice(2, 10);
 
 export function useSwonalState() {
   const [users, setUsers] = useState<UserProfile[]>([]);
+  const [serverMode, setServerMode] = useState<'sync-hub' | 'kiosk'>('kiosk');
   const [exercises, setExercises] = useState<Exercise[]>([]);
   // False until the first /api/state load, so an empty list can mean "still loading" or "no exercises".
   const [exercisesLoaded, setExercisesLoaded] = useState(false);
@@ -269,6 +272,43 @@ export function useSwonalState() {
 
   const [telemetry, setTelemetry] = useState<TelemetryFrame>(DEFAULT_TELEMETRY);
   const [daemonConnected, setDaemonConnected] = useState(false);
+  const [tonalSyncConnected, setTonalSyncConnected] = useState(false);
+  const tonalSyncWsSeqRef = useRef(0);
+  const serverModeRef = useRef<'kiosk' | 'sync-hub'>('kiosk');
+  const [heartRate, setHeartRate] = useState<HeartRateLive | null>(null);
+  const heartRateStaleTimerRef = useRef<number | null>(null);
+  const heartRateWsSeqRef = useRef(0);
+
+  const applyHeartRate = useCallback((next: HeartRateLive | null, fromWs = false) => {
+    if (fromWs) {
+      heartRateWsSeqRef.current += 1;
+    }
+    if (heartRateStaleTimerRef.current !== null) {
+      window.clearTimeout(heartRateStaleTimerRef.current);
+      heartRateStaleTimerRef.current = null;
+    }
+    setHeartRate(next);
+    if (next) {
+      const ttl =
+        typeof next.expiresInMs === 'number' && Number.isFinite(next.expiresInMs)
+          ? Math.min(8_000, Math.max(250, Math.round(next.expiresInMs)))
+          : 8_000;
+      heartRateStaleTimerRef.current = window.setTimeout(() => {
+        setHeartRate(null);
+        heartRateStaleTimerRef.current = null;
+      }, ttl);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (heartRateStaleTimerRef.current !== null) {
+        window.clearTimeout(heartRateStaleTimerRef.current);
+      }
+    };
+  }, []);
+  const [experimentalModesEnabled, setExperimentalModesEnabledState] = useState(false);
+  const experimentalModesSeqRef = useRef(0);
   const [wsConnected, setWsConnected] = useState(false);
   const [safetyEvent, setSafetyEvent] = useState<SafetyEvent | null>(null);
   const [lastPrBanner, setLastPrBanner] = useState<string | null>(null);
@@ -655,6 +695,10 @@ export function useSwonalState() {
     (accessory: AccessoryType | null, load: WeightLoad | null, userId?: string): boolean => {
       const ws = wsRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+      // A Docker Sync Hub has no local motor daemon; workouts are queued for the Tonal kiosk instead,
+      // so treat app-made motor loads as an accepted no-op when the socket is open (never LINK_LOST
+      // or LOAD_NOT_SENT).
+      if (serverModeRef.current === 'sync-hub') return true;
       if (!accessory && !load) return true;
       if (stepLoadsSupportedRef.current) {
         stepLoadCounterRef.current += 1;
@@ -677,6 +721,9 @@ export function useSwonalState() {
 
   const refreshBootstrap = useCallback(async () => {
     const seq = ++bootstrapSeqRef.current;
+    const wsSeqAtStart = heartRateWsSeqRef.current;
+    const tonalSyncSeqAtStart = tonalSyncWsSeqRef.current;
+    const expSeqBefore = experimentalModesSeqRef.current;
     bootstrapAbortRef.current?.abort();
     if (bootstrapSlowTimerRef.current) {
       clearTimeout(bootstrapSlowTimerRef.current);
@@ -711,13 +758,20 @@ export function useSwonalState() {
         return;
       }
       const data = (await resp.json()) as {
+        serverMode?: 'sync-hub' | 'kiosk';
         users: UserProfile[];
         exercises: Exercise[];
         templates: WorkoutTemplate[];
         sessionState: SharedSessionState;
         daemonConnected: boolean;
+        tonalSyncConnected?: boolean;
+        heartRate?: HeartRateLive | null;
+        experimentalModesEnabled?: boolean;
       };
       if (bootstrapSeqRef.current !== seq) return;
+      const nextServerMode = data.serverMode === 'sync-hub' ? 'sync-hub' : 'kiosk';
+      serverModeRef.current = nextServerMode;
+      setServerMode(nextServerMode);
       setUsers(data.users);
       setExercises(data.exercises);
       setExercisesLoaded(true);
@@ -725,6 +779,15 @@ export function useSwonalState() {
       applySharedSessionId(data.sessionState?.activeSessionId);
       setSessionState(data.sessionState);
       setDaemonConnected(data.daemonConnected);
+      if (typeof data.tonalSyncConnected === 'boolean' && tonalSyncWsSeqRef.current === tonalSyncSeqAtStart) {
+        setTonalSyncConnected(data.tonalSyncConnected);
+      }
+      if (data.heartRate !== undefined && heartRateWsSeqRef.current === wsSeqAtStart) {
+        applyHeartRate(data.heartRate ?? null, false);
+      }
+      if (experimentalModesSeqRef.current === expSeqBefore) {
+        setExperimentalModesEnabledState(Boolean(data.experimentalModesEnabled));
+      }
 
       if (data.exercises.length > 0) {
         setSelectedExerciseId((prev) => pickInitialExerciseId(prev, data.exercises));
@@ -748,7 +811,7 @@ export function useSwonalState() {
         }
       }
     }
-  }, [applySharedSessionId]);
+  }, [applySharedSessionId, applyHeartRate]);
 
   const refreshUserHistory = useCallback(async (userId: string) => {
     if (!userId) return;
@@ -817,6 +880,12 @@ export function useSwonalState() {
       }
     };
   }, [refreshBootstrap]);
+
+  useEffect(() => {
+    if (wsConnected && !exercisesLoaded) {
+      void refreshBootstrap();
+    }
+  }, [wsConnected, exercisesLoaded, refreshBootstrap]);
 
   useEffect(() => {
     if (activeUser?.id) {
@@ -1021,6 +1090,11 @@ export function useSwonalState() {
           } else if (msg.type === 'daemon_status') {
             setDaemonConnected(Boolean(msg.connected));
             stepLoadsSupportedRef.current = msg.stepLoads === true;
+          } else if (msg.type === 'tonal_sync_status') {
+            tonalSyncWsSeqRef.current += 1;
+            setTonalSyncConnected(Boolean(msg.connected));
+          } else if (msg.type === 'heart_rate') {
+            applyHeartRate((msg.heartRate as HeartRateLive | null | undefined) ?? null, true);
           } else if (msg.type === 'step_load_status') {
             // Only the answer to this client's newest step load: an older one was replaced by it here.
             const status = msg as StepLoadStatus;
@@ -1053,6 +1127,13 @@ export function useSwonalState() {
               timestamp: Date.now(),
             });
             soundEngine.playSafetyCutout(activeProviderIdRef.current, activeUserIdRef.current);
+          } else if (msg.type === 'experimental_modes_updated') {
+            if (typeof msg.enabled === 'boolean') {
+              experimentalModesSeqRef.current += 1;
+              setExperimentalModesEnabledState(msg.enabled);
+            } else {
+              void refreshBootstrapRef.current();
+            }
           } else if (
             msg.type === 'users_updated' ||
             msg.type === 'user_updated' ||
@@ -1256,12 +1337,10 @@ export function useSwonalState() {
 
   const togglePartnerMode = useCallback(
     (enabled: boolean, partnerIds?: string[]) => {
-      const ids =
-        partnerIds ??
-        (users.length >= 2 ? [users[0].id, users[1].id] : users.map((u) => u.id));
-      sendWs({ type: 'set_partner_mode', enabled, partnerUserIds: ids });
+      sendWs({ type: 'set_partner_mode', enabled, partnerUserIds: partnerIds,
+        expectedActiveUserId: enabled ? partnerIds?.[0] : undefined });
     },
-    [sendWs, users]
+    [sendWs]
   );
 
   // Workout Routine & Logging
@@ -1536,7 +1615,8 @@ export function useSwonalState() {
           weightLb: telemetry.target_weight_lb,
           repsCompleted,
           rpe: rpe ?? null,
-          restSeconds: currentStep?.restSeconds ?? 60,
+          // The step's rest; left out in a free lift (the kiosk then uses the lifter's Default Rest).
+          ...restFieldForStep(currentStep),
           // The routine's plan for this set (all null in a free lift).
           ...setPlanForStep(currentStep, activeExercise.id),
         }),
@@ -2068,6 +2148,27 @@ export function useSwonalState() {
     };
   }, [webPlayerEnabled, activeProviderId, musicState.isConnected, activeUser?.id, refreshMusic]);
 
+  const setExperimentalModesEnabled = useCallback(async (enabled: boolean) => {
+    const reqSeq = ++experimentalModesSeqRef.current;
+    try {
+      const resp = await fetch('/api/admin/experimental-modes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      if (!resp.ok) {
+        void refreshBootstrap();
+        throw new Error('Failed to update experimental modes setting');
+      }
+      if (experimentalModesSeqRef.current === reqSeq) {
+        setExperimentalModesEnabledState(enabled);
+      }
+    } catch (err) {
+      void refreshBootstrap();
+      throw err;
+    }
+  }, [refreshBootstrap]);
+
   return {
     bootstrapState,
     bootstrapLoading: bootstrapState.status === 'loading',
@@ -2084,6 +2185,10 @@ export function useSwonalState() {
     sessions,
     sessionState,
     telemetry,
+    heartRate:
+      heartRate && (!heartRate.userId || !activeUser?.id || heartRate.userId === activeUser.id)
+        ? heartRate
+        : null,
     daemonConnected,
     wsConnected,
     safetyEvent,
@@ -2164,5 +2269,11 @@ export function useSwonalState() {
     refreshBootstrap,
     refreshUserHistory,
     subscribeLiveTelemetry,
+    exercisesLoaded,
+    serverMode,
+    isSyncHub: serverMode === 'sync-hub',
+    tonalSyncConnected,
+    experimentalModesEnabled,
+    setExperimentalModesEnabled,
   };
 }

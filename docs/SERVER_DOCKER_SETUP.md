@@ -9,6 +9,18 @@
 
 > **Hardware safety note:** `docker-compose.server.yml` runs **only `server-app`** with zero `tonal-daemon` or motor hardware dependencies. Motor control and `<5ms` emergency `WEIGHT OFF` always remain local on the Tonal V1 tablet, and the Kiosk continues working offline if this server restarts or goes unreachable.
 
+## Web UI Preview (`SWONAL_SERVER_MODE=sync-hub`)
+
+The Docker image runs in **`sync-hub` mode** by default (`SWONAL_SERVER_MODE=sync-hub`), presenting a focused, always-on **Sync & MCP Hub** on port `3000` with **no local motor/kiosk controls**:
+
+- **Sync & MCP Hub (`/`)** — Always-available synced **History & PRs**, per-user **Workouts / Routines** (with Queue for Kiosk), and **Swocial** feed, even while the Tonal is turned off.
+- **History & PRs (`/history`)** — Full-width progression analytics, personal records, and session history per lifter.
+- **Server Settings (`/settings`)** — Synced household profiles & routines, Swocial friends, **MCP Server** endpoints/snippets, Network/HA event bus, and Security/Backups (kiosk-only controls like live weight, music, calibration, and AI Voice Coach are hidden).
+
+| Sync & MCP Hub (`/`) | History & PRs (`/history`) | Server Settings (`/settings`) |
+| :---: | :---: | :---: |
+| <img src="screenshots/server_docker_companion.png" alt="Swonal Sync & MCP Hub Web UI" width="220" /> | <img src="screenshots/server_docker_history.png" alt="Swonal Server History & PRs Web UI" width="360" /> | <img src="screenshots/server_docker_settings.png" alt="Swonal Server Settings Web UI" width="360" /> |
+
 ---
 
 ## 1. Start the Server with Docker Compose
@@ -31,6 +43,17 @@ curl -s http://localhost:3000/api/health
 ```
 
 You should see a JSON response with `"status":"ok"` (it is normal for `"daemonConnected":false` in server-only mode — your Tonal Kiosk connects to the server over `/ws/sync`).
+
+### Published Container Images & Architectures
+
+Multi-architecture images (`linux/amd64` and `linux/arm64` for x86 servers, Raspberry Pi, Apple Silicon, and ARM NAS hosts) are automatically built and published to GitHub Container Registry (GHCR) by [`.github/workflows/release.yml`](../.github/workflows/release.yml):
+
+| Tag | Description |
+| --- | --- |
+| `ghcr.io/brombomb/swonal-ui:latest` | Newest stable release (or updated explicitly via manual `workflow_dispatch` with `publish_latest=true`) |
+| `ghcr.io/brombomb/swonal-ui:X.Y.Z` | Pinned semantic version (e.g. `2.20.0`) |
+| `ghcr.io/brombomb/swonal-ui:X.Y` / `:X` | Rolling minor / major version tags |
+| `ghcr.io/brombomb/swonal-ui:sha-<commit>` | Immutable commit-SHA tag |
 
 ### Updating the Container
 

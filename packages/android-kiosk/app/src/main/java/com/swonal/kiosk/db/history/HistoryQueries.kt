@@ -160,8 +160,12 @@ internal fun SwonalDatabase.historySetsPerMuscleGroupUnlocked(c: SQLiteConnectio
  * theirs, sorted. Workouts starting after [untilMs] are left out (pass now, so a workout synced from
  * a device whose clock runs ahead doesn't count early); one starting exactly at [untilMs] counts.
  */
-suspend fun SwonalDatabase.historyWorkoutDayKeys(userId: String, tz: TimeZone, untilMs: Long = Long.MAX_VALUE): List<Int> = withDb { c ->
-    c.prepare("SELECT DISTINCT $STARTED_AT $OWN_SETS AND $STARTED_AT <= ?").useStmt { s ->
+suspend fun SwonalDatabase.historyWorkoutDayKeys(userId: String, tz: TimeZone, untilMs: Long = Long.MAX_VALUE): List<Int> =
+    withDb { c -> historyWorkoutDayKeysUnlocked(c, userId, tz, untilMs) }
+
+/** [historyWorkoutDayKeys] on a connection the caller already holds (under dbMutex). */
+internal fun SwonalDatabase.historyWorkoutDayKeysUnlocked(c: SQLiteConnection, userId: String, tz: TimeZone, untilMs: Long = Long.MAX_VALUE): List<Int> {
+    return c.prepare("SELECT DISTINCT $STARTED_AT $OWN_SETS AND $STARTED_AT <= ?").useStmt { s ->
         s.bindText(1, userId)
         s.bindText(2, isoBound(untilMs))
         val days = sortedSetOf<Int>()
@@ -171,7 +175,16 @@ suspend fun SwonalDatabase.historyWorkoutDayKeys(userId: String, tz: TimeZone, u
 }
 
 /** The lifter's current and longest weekly streak as of [nowMs], using their own week start; later workouts don't count. */
-suspend fun SwonalDatabase.historyWeeklyStreak(userId: String, nowMs: Long, tz: TimeZone): HistoryCalendar.Streak {
-    val weekStart = HistoryCalendar.resolveWeekStart(getUserById(userId)?.weekStart)
-    return HistoryCalendar.weeklyStreak(historyWorkoutDayKeys(userId, tz, nowMs), HistoryCalendar.dayKey(nowMs, tz), weekStart)
+suspend fun SwonalDatabase.historyWeeklyStreak(userId: String, nowMs: Long, tz: TimeZone): HistoryCalendar.Streak =
+    withDb { c -> historyWeeklyStreakUnlocked(c, userId, nowMs, tz) }
+
+/** [historyWeeklyStreak] on a connection the caller already holds (under dbMutex): week start and days from one state. */
+internal fun SwonalDatabase.historyWeeklyStreakUnlocked(c: SQLiteConnection, userId: String, nowMs: Long, tz: TimeZone): HistoryCalendar.Streak {
+    // The live profile's week start, as getUserById reads it (a missing or deleted profile gets the default).
+    val stored = c.prepare("SELECT week_start FROM users WHERE id = ? AND deleted_at_ms IS NULL").useStmt { s ->
+        s.bindText(1, userId)
+        if (s.step()) getNullableLong(s, 0)?.toInt() else null
+    }
+    val weekStart = HistoryCalendar.resolveWeekStart(stored)
+    return HistoryCalendar.weeklyStreak(historyWorkoutDayKeysUnlocked(c, userId, tz, nowMs), HistoryCalendar.dayKey(nowMs, tz), weekStart)
 }

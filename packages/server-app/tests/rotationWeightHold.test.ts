@@ -15,10 +15,10 @@ describe('RotationWeightHold', () => {
   const on = { weight_enabled: true, link_lost: false, target_weight_lb: 55 };
   const off = { weight_enabled: false, link_lost: false, target_weight_lb: 55 };
   /** The lifter and session the rotation was for, as the server captured it when it rotated. */
-  const B: RotationScope = { userId: 'b', sessionId: 's1' };
+  const B: RotationScope = { userId: 'b', sessionId: 's1', partnerUserIds: ['a', 'b'] };
 
   function setup() {
-    const scope: RotationScope = { userId: 'b', sessionId: 's1' };
+    const scope: RotationScope = { ...B };
     const hold = new RotationWeightHold(() => ({ ...scope }));
     const sent: Array<Record<string, unknown>> = [];
     const send = (msg: Record<string, unknown>) => {
@@ -27,6 +27,16 @@ describe('RotationWeightHold', () => {
     };
     return { scope, hold, sent, send };
   }
+
+  it('drops a refused weight after the pair ends and restarts with the same lifters', () => {
+    const { hold, scope, sent, send } = setup();
+    hold.sentRotation(rotation, 0, B);
+    expect(hold.onDaemonError(engaged, 10)).toBe(true);
+    scope.partnerUserIds = ['a', 'b'];
+    hold.onDaemonTelemetry(off, 20, send);
+    expect(sent).toEqual([]);
+    expect(hold.isHolding()).toBe(false);
+  });
 
   it('holds a refused rotation weight and resends it on the first live weight-off frame', () => {
     const { hold, sent, send } = setup();

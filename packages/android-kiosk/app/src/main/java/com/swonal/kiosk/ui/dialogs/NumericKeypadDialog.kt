@@ -11,7 +11,8 @@ import com.swonal.kiosk.theme.SwonalFonts
 
 /**
  * Shared exact-number keypad (draft display, range hint, quick presets, 3x4 keypad, submit CTA).
- * Subclasses: [WeightKeypadDialog] (target weight) and [AutoCompleteTimerDialog] (timer seconds).
+ * Subclasses: [WeightKeypadDialog] (target weight), [AutoCompleteTimerDialog] (timer seconds),
+ * [DefaultRestDialog] (rest seconds) and [RoutineStepKeypadDialog] (a routine step's weight, sets or reps).
  */
 abstract class NumericKeypadDialog : BaseSwonalDialog() {
 
@@ -20,6 +21,7 @@ abstract class NumericKeypadDialog : BaseSwonalDialog() {
     override val maxDialogWidthDp: Int = 350
 
     private var draftText: String = ""
+    private var keyPressed = false
     private lateinit var draftDisplay: TextView
 
     protected abstract val headerTitle: String
@@ -28,6 +30,10 @@ abstract class NumericKeypadDialog : BaseSwonalDialog() {
     protected abstract val submitLabel: String
     protected abstract val presets: List<Preset>
     protected open val presetColumns: Int = 3
+    /** Height of a quick-preset button (and its row filler), in dp. */
+    protected open val presetHeightDp: Int = 42
+    /** Height of the Clear button next to the display (shown when [allowDecimal]), in dp. */
+    protected open val clearHeightDp: Int = 34
 
     /** Allows one decimal digit (adds a "." key; Clear moves next to the display). */
     protected open val allowDecimal: Boolean = false
@@ -42,6 +48,15 @@ abstract class NumericKeypadDialog : BaseSwonalDialog() {
 
     /** Whether [preset] can be picked; one that can't stays in the grid, greyed out and disabled. */
     protected open fun isPresetEnabled(preset: Preset): Boolean = true
+
+    /** Optional content between the range hint and the quick presets (e.g. an AUTO choice). */
+    protected open fun addAbovePresets(root: LinearLayout) = Unit
+
+    /**
+     * When true, the first digit (or ".") typed starts a new number instead of adding to the value the
+     * keypad opened on; Clear and ⌫ edit that value as usual and count as the first key.
+     */
+    protected open val replaceDraftOnFirstKey: Boolean = false
 
     /** A preset was tapped or the draft submitted. Return true to close the dialog. */
     protected abstract fun onValueChosen(value: Double): Boolean
@@ -93,9 +108,9 @@ abstract class NumericKeypadDialog : BaseSwonalDialog() {
         displayBox.addView(centerNumWrap)
 
         if (allowDecimal) {
-            displayBox.addView(makePillButton("Clear") { handleKey("Clear") }.apply {
+            displayBox.addView(makePillButton(KeypadDraft.CLEAR) { handleKey(KeypadDraft.CLEAR) }.apply {
                 textSize = 11.5f
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(clearHeightDp))
             })
         }
         root.addView(displayBox)
@@ -113,6 +128,8 @@ abstract class NumericKeypadDialog : BaseSwonalDialog() {
             ).apply { bottomMargin = dp(10) }
         })
 
+        addAbovePresets(root)
+
         // Quick presets grid
         val cols = presetColumns.coerceAtLeast(1)
         presets.chunked(cols).forEach { rowPresets ->
@@ -128,7 +145,7 @@ abstract class NumericKeypadDialog : BaseSwonalDialog() {
                 val btn = makePillButton(preset.label, active = isPresetActive(preset), mono = isNumeric) {
                     if (onValueChosen(preset.value)) dismiss()
                 }.apply {
-                    layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, dp(presetHeightDp), 1f).apply {
                         if (colIdx < cols - 1) marginEnd = dp(8)
                     }
                     if (!isPresetEnabled(preset)) {
@@ -141,14 +158,18 @@ abstract class NumericKeypadDialog : BaseSwonalDialog() {
             // Keep a short last row's buttons the same width as the full rows above.
             repeat(cols - rowPresets.size) {
                 row.addView(View(requireContext()).apply {
-                    layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
+                    layoutParams = LinearLayout.LayoutParams(0, dp(presetHeightDp), 1f)
                 })
             }
             root.addView(row)
         }
 
         // 3x4 Numeric Keypad
-        val bottomRow = if (allowDecimal) listOf(".", "0", "⌫") else listOf("Clear", "0", "⌫")
+        val bottomRow = if (allowDecimal) {
+            listOf(KeypadDraft.DOT, "0", KeypadDraft.BACKSPACE)
+        } else {
+            listOf(KeypadDraft.CLEAR, "0", KeypadDraft.BACKSPACE)
+        }
         val keys = listOf(
             listOf("1", "2", "3"),
             listOf("4", "5", "6"),
@@ -164,11 +185,11 @@ abstract class NumericKeypadDialog : BaseSwonalDialog() {
                 ).apply { bottomMargin = dp(8) }
             }
             keyRow.forEachIndexed { idx, key ->
-                val isMonoKey = key.length == 1 && (key[0].isDigit() || key == ".")
+                val isMonoKey = key.length == 1 && (key[0].isDigit() || key == KeypadDraft.DOT)
                 val btn = makePillButton(key, mono = isMonoKey) {
                     handleKey(key)
                 }.apply {
-                    textSize = if (key == "Clear") 13f else 18f
+                    textSize = if (key == KeypadDraft.CLEAR) 13f else 18f
                     layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply {
                         if (idx < 2) marginEnd = dp(8)
                     }
@@ -197,23 +218,14 @@ abstract class NumericKeypadDialog : BaseSwonalDialog() {
     }
 
     private fun handleKey(key: String) {
-        draftText = when (key) {
-            "Clear" -> "0"
-            "⌫" -> if (draftText.length <= 1) "0" else draftText.dropLast(1)
-            "." -> {
-                if (!allowDecimal || draftText.contains('.')) draftText
-                else if (draftText.length < maxDigits - 1) "$draftText." else draftText
-            }
-            else -> {
-                val dotIdx = draftText.indexOf('.')
-                when {
-                    dotIdx >= 0 && draftText.length - dotIdx > 1 -> draftText // max 1 decimal digit
-                    draftText == "0" -> key
-                    draftText.length < maxDigits -> draftText + key
-                    else -> draftText
-                }
-            }
-        }
+        draftText = KeypadDraft.next(
+            draft = draftText,
+            key = key,
+            allowDecimal = allowDecimal,
+            maxDigits = maxDigits,
+            startNew = replaceDraftOnFirstKey && !keyPressed
+        )
+        keyPressed = true
         draftDisplay.text = draftText
     }
 }

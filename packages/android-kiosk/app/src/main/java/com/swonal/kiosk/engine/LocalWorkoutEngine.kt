@@ -9,6 +9,8 @@ import com.swonal.kiosk.model.AppStateResponse
 import com.swonal.kiosk.model.ArmPositionSets
 import com.swonal.kiosk.model.AuthStatus
 import com.swonal.kiosk.model.AutoCompleteSetTimer
+import com.swonal.kiosk.model.RestTimerPrefs
+import com.swonal.kiosk.model.RestTimerSettings
 import com.swonal.kiosk.model.Exercise
 import com.swonal.kiosk.model.ExercisePref
 import com.swonal.kiosk.model.OverloadSuggestion
@@ -24,6 +26,7 @@ import com.swonal.kiosk.model.Units
 import com.swonal.kiosk.model.WeightLimits
 import com.swonal.kiosk.model.User
 import com.swonal.kiosk.model.WorkoutBlock
+import com.swonal.kiosk.heartrate.HeartRateSummary
 import com.swonal.kiosk.model.WorkoutSession
 import com.swonal.kiosk.model.WorkoutTemplate
 import com.swonal.kiosk.model.ArchivedFilter
@@ -74,7 +77,9 @@ class LocalWorkoutEngine(
      */
     private val daemonSetLifterWeight: ((userId: String, weightLb: Double, profile: String, modifierPct: Int, stillValid: () -> Boolean) -> Unit)? = null,
     /** The clock [queueTemplate] stamps queuedAt from; tests fix it. */
-    private val queuedAtClockMs: () -> Long = { System.currentTimeMillis() }
+    private val queuedAtClockMs: () -> Long = { System.currentTimeMillis() },
+    /** Optional supplier returning (userId, HeartRateSummary) for a completing session. */
+    private val heartRateForSession: (String) -> Pair<String, HeartRateSummary>? = { null }
 ) {
     private val stateLock = Any()
     /**
@@ -99,6 +104,14 @@ class LocalWorkoutEngine(
 
     @Volatile
     private var sessionState = SharedSessionState()
+    // Stopping and re-enabling even the same roster revokes the old pair's pending loads.
+    private var pairRevision = 0L
+    internal fun workInRevision(): Long? = synchronized(stateLock) {
+        pairRevision.takeIf { sessionState.partnerModeEnabled }
+    }
+
+    // Under stateLock, the removed lifter whose replacement was selected without a handoff.
+    private var fallbackFromUserId: String? = null
 
     private val _sessionStateFlow = MutableStateFlow(SharedSessionState())
     val sessionStateFlow: StateFlow<SharedSessionState> = _sessionStateFlow.asStateFlow()
@@ -173,25 +186,39 @@ class LocalWorkoutEngine(
         // were made: a slow update can't publish its older state over a newer one (e.g. an old
         // session's completion over a new routine's session). Setting a StateFlow never blocks.
         synchronized(stateLock) {
-            sessionState = sessionState.transform()
+            val next = sessionState.transform()
+            if (next.partnerModeEnabled != sessionState.partnerModeEnabled || next.partnerUserIds != sessionState.partnerUserIds) {
+                pairRevision++
+            }
+            sessionState = next
             beforeSessionStatePublishForTest?.invoke()
             _sessionStateFlow.value = sessionState
             sessionState
         }
 
     suspend fun getAppState(daemonConnected: Boolean): AppStateResponse {
+        val beforeRead = getSessionState()
         val users = db.listUsers()
+        val liveIds = users.mapTo(mutableSetOf()) { it.id }
+        val missingPartners = beforeRead.partnerUserIds.filterNot(liveIds::contains)
+        val state = if (missingPartners.isEmpty() && beforeRead.activeUserId in liveIds) {
+            getSessionState()
+        } else {
+            updateSessionState {
+                // A sync pull can remove profiles without calling deleteUser. Reconcile the roster
+                // before selecting a fallback, even if the active lifter survived the pull.
+                val roster = if (partnerUserIds.any { it in missingPartners }) {
+                    copy(partnerModeEnabled = false, partnerUserIds = emptyList(), activePartnerIndex = 0)
+                } else this
+                if (activeUserId == beforeRead.activeUserId && activeUserId !in liveIds) {
+                    roster.withActiveUser(users.firstOrNull()?.id.orEmpty(), fallback = true)
+                } else roster
+            }
+        }
         val exercises = db.listExercises()
         val templates = db.listTemplates()
-        val state = getSessionState()
-        val validActive = if (users.any { it.id == state.activeUserId }) {
-            state
-        } else {
-            val fallback = users.firstOrNull()?.id.orEmpty()
-            updateSessionState { copy(activeUserId = fallback) }
-        }
         return AppStateResponse(
-            sessionState = validActive,
+            sessionState = state,
             daemonConnected = daemonConnected,
             users = users,
             exercises = exercises,
@@ -218,8 +245,7 @@ class LocalWorkoutEngine(
      */
     fun activateUser(user: User): SharedSessionState =
         updateSessionState {
-            val idx = partnerUserIds.indexOf(user.id).let { if (it >= 0) it else 0 }
-            copy(activeUserId = user.id, activePartnerIndex = idx)
+            withActiveUser(user.id)
         }
 
     /**
@@ -245,9 +271,14 @@ class LocalWorkoutEngine(
         }
     }
 
-    private fun SharedSessionState.withActiveUser(userId: String): SharedSessionState {
-        val idx = partnerUserIds.indexOf(userId).let { if (it >= 0) it else 0 }
-        return copy(activeUserId = userId, activePartnerIndex = idx)
+    private fun SharedSessionState.withActiveUser(userId: String, fallback: Boolean = false): SharedSessionState {
+        fallbackFromUserId = if (fallback) activeUserId else null
+        val index = partnerUserIds.indexOf(userId)
+        return copy(
+            activeUserId = userId,
+            activePartnerIndex = index.coerceAtLeast(0),
+            partnerModeEnabled = partnerModeEnabled && index >= 0
+        )
     }
 
     /**
@@ -263,14 +294,35 @@ class LocalWorkoutEngine(
             }
         }
 
-    fun setPartnerMode(enabled: Boolean, partnerUserIds: List<String>? = null): SharedSessionState {
+    fun setPartnerMode(
+        enabled: Boolean,
+        partnerUserIds: List<String>? = null,
+        displayedLifterId: String? = null,
+        expectedState: SharedSessionState? = null
+    ): SharedSessionState {
         return updateSessionState {
+            if (expectedState != null && this !== expectedState) return@updateSessionState this
             val ids = if (!partnerUserIds.isNullOrEmpty()) partnerUserIds else this.partnerUserIds
+            val lifterId = displayedLifterId ?: activeUserId
+            if (enabled || lifterId != activeUserId) fallbackFromUserId = null
             copy(
+                activeUserId = lifterId,
                 partnerModeEnabled = enabled && ids.size >= 2,
-                partnerUserIds = ids
+                partnerUserIds = ids,
+                activePartnerIndex = ids.indexOf(lifterId).coerceAtLeast(0)
             )
         }
+    }
+
+    /** Mirror the confirmed participants while keeping the local workout, exercise and timer. */
+    fun applyServerWorkIn(state: SharedSessionState): SharedSessionState = updateSessionState {
+        if (state.partnerModeEnabled || state.activeUserId != activeUserId) fallbackFromUserId = null
+        copy(
+            activeUserId = state.activeUserId.ifBlank { activeUserId },
+            partnerModeEnabled = state.partnerModeEnabled,
+            partnerUserIds = state.partnerUserIds,
+            activePartnerIndex = state.activePartnerIndex
+        )
     }
 
     fun setRestTimer(endsAtMs: Long?): SharedSessionState {
@@ -361,10 +413,17 @@ class LocalWorkoutEngine(
 
     suspend fun deleteUser(userId: String): Boolean {
         val deleted = db.deleteUser(userId)
-        if (deleted && getSessionState().activeUserId == userId) {
+        if (!deleted) return false
+        updateSessionState {
+            if (userId in partnerUserIds) {
+                copy(partnerModeEnabled = false, partnerUserIds = partnerUserIds - userId, activePartnerIndex = 0)
+            } else this
+        }
+        if (getSessionState().activeUserId == userId) {
             val next = db.listUsers().firstOrNull()
             if (next != null) {
-                setActiveUser(next.id)
+                updateSessionState { if (activeUserId == userId) withActiveUser(next.id, fallback = true) else this }
+                persistCurrentActiveUser()
             }
         }
         return deleted
@@ -382,6 +441,29 @@ class LocalWorkoutEngine(
     suspend fun setAutoCompleteTimerSec(userId: String, seconds: Int): Int {
         val normalized = AutoCompleteSetTimer.normalizeSeconds(seconds)
         db.setSetting(SETTING_AUTO_COMPLETE_TIMER_PREFIX + userId, normalized.toString())
+        return normalized
+    }
+
+    /** Per-profile rest-timer preferences (On with a 60 s default when never set). Device-local setting. */
+    suspend fun getRestTimerPrefs(userId: String): RestTimerPrefs = RestTimerPrefs(
+        enabled = RestTimerSettings.parseEnabled(db.getSetting(SETTING_REST_TIMER_ENABLED_PREFIX + userId)),
+        defaultSec = RestTimerSettings.parseDefaultSec(db.getSetting(SETTING_DEFAULT_REST_SEC_PREFIX + userId))
+    )
+
+    /**
+     * Saves [userId]'s Rest Timer On / Off only: their Default Rest is left as stored. Each setting
+     * is saved on its own, so changing one never writes the other from a value shown before it
+     * was read (or after a read failed).
+     */
+    suspend fun setRestTimerEnabled(userId: String, enabled: Boolean): Boolean {
+        db.setSetting(SETTING_REST_TIMER_ENABLED_PREFIX + userId, if (enabled) "1" else "0")
+        return enabled
+    }
+
+    /** Saves [userId]'s Default Rest only (clamped to 0–600 s) and returns what was stored. */
+    suspend fun setDefaultRestSec(userId: String, seconds: Int): Int {
+        val normalized = RestTimerSettings.normalizeSeconds(seconds)
+        db.setSetting(SETTING_DEFAULT_REST_SEC_PREFIX + userId, normalized.toString())
         return normalized
     }
 
@@ -507,6 +589,15 @@ class LocalWorkoutEngine(
     /** Archive (hide from the main list, keep history) or restore a routine. Null = not found. */
     suspend fun setTemplateArchived(templateId: String, archived: Boolean): WorkoutTemplate? =
         db.setTemplateArchived(templateId, archived)
+
+    /**
+     * Copies a routine to a lifter, or duplicates it for its own lifter ([SwonalDatabase.copyTemplate]).
+     * Steps are stored as they are: not through [createTemplate], whose unit normalization would rescale
+     * a kg lifter's copy. Null = the routine or the lifter doesn't exist or was deleted; throws as
+     * [SwonalDatabase.copyTemplate] does for a routine without steps or with missing exercises.
+     */
+    suspend fun copyTemplate(templateId: String, targetUserId: String): WorkoutTemplate? =
+        db.copyTemplate(templateId, targetUserId)
 
     suspend fun createTemplate(
         userId: String,
@@ -639,8 +730,7 @@ class LocalWorkoutEngine(
         activeWorkoutGuard.activating {
             updateSessionState {
                 val user = prepared.user ?: return@updateSessionState copy(activeSessionId = prepared.session.id)
-                val idx = partnerUserIds.indexOf(user.id).let { if (it >= 0) it else 0 }
-                copy(activeUserId = user.id, activePartnerIndex = idx, activeSessionId = prepared.session.id)
+                withActiveUser(user.id).copy(activeSessionId = prepared.session.id)
             }
         }
 
@@ -724,7 +814,12 @@ class LocalWorkoutEngine(
         weightLb: Double,
         repsCompleted: Int,
         rpe: Double? = null,
-        restSeconds: Int = 60,
+        /**
+         * The routine step's rest, or null for none (Free Lift, or a remote client that sent none):
+         * then the lifter's Default Rest applies. Nothing starts while the lifter's rest timer is
+         * Off ([RestTimerSettings.restAfterSet]).
+         */
+        restSeconds: Int? = null,
         remote: Boolean = false,
         resetReps: () -> Unit = daemonResetReps,
         partnerWeightStillValid: () -> Boolean = { true },
@@ -736,7 +831,7 @@ class LocalWorkoutEngine(
         val safeReps = repsCompleted.coerceIn(0, 500)
         val volumeLb = round(safeWeight * safeReps * 10.0) / 10.0
         val oneRepMaxEst = Units.estimateEpley1Rm(safeWeight, safeReps)
-        val state = getSessionState()
+        val (state, revision) = withSessionStateLocked { it to workInRevision() }
         // An explicit lifter must be a live profile (the session owner included), as on the server.
         // Without one, the active lifter applies only to the active session, and only while it is
         // a live profile (Work In can rotate to a partner deleted since); otherwise the set belongs
@@ -746,6 +841,18 @@ class LocalWorkoutEngine(
             throw IllegalArgumentException("Unknown userId for this set")
         }
         val lifterUserId = explicitUserId ?: omittedSetLifter(sessionId, state)
+        // The set's lifter's rest-timer setting, read now and not after the insert: between the
+        // insert and a local log's Work-In rotation and rep reset below nothing suspends (but a test
+        // hook), so no other change can land in between. The insert saves the set for this same
+        // lifter (the one named or active, else the session's owner). Unreadable: On with the 60 s
+        // default, so the step's rest or today's 60 s Free Lift rest.
+        val restPrefs = try {
+            (lifterUserId ?: db.getSessionOwnerId(sessionId))?.let { getRestTimerPrefs(it) } ?: RestTimerPrefs()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            RestTimerPrefs()
+        }
 
         val outcome = db.insertSetAndEvaluatePr(
             sessionId = sessionId,
@@ -763,8 +870,11 @@ class LocalWorkoutEngine(
         ) ?: throw IllegalArgumentException("Workout session not found: $sessionId")
         val effectiveUserId = outcome.setLog.userId
 
-        if (restSeconds > 0) {
-            startRestTimerSeconds(restSeconds)
+        // The logged lifter's rest-timer setting (read before the insert) decides: Off = none, Free
+        // Lift = their default. Only the on-screen countdown; nothing here reaches the motor.
+        val rest = RestTimerSettings.restAfterSet(restPrefs, restSeconds)
+        if (rest > 0) {
+            startRestTimerSeconds(rest)
         }
 
         // Partner "Work In" rotation matching server-app/apiRoutes.ts:514-553
@@ -781,12 +891,15 @@ class LocalWorkoutEngine(
             // Read and rotated in one step under stateLock (nothing here suspends): only from the
             // lifter who logged, on the logged session. A lifter picked while the set saved (or
             // another session made active) stays, as on server-app.
-            var workIn = false
+            var keepCurrentReps = false
             var rotatedTo: String? = null
             updateSessionState {
-                workIn = partnerModeEnabled && partnerUserIds.size >= 2
-                if (workIn && activeUserId == effectiveUserId && activeSessionId == sessionId) {
+                val workIn = partnerModeEnabled && partnerUserIds.size >= 2
+                keepCurrentReps = workIn || (state.partnerModeEnabled && activeUserId != effectiveUserId &&
+                    fallbackFromUserId != effectiveUserId)
+                if (workIn && revision == pairRevision && activeUserId == effectiveUserId && activeSessionId == sessionId) {
                     val nextIdx = (activePartnerIndex + 1) % partnerUserIds.size
+                    fallbackFromUserId = null
                     rotatedTo = partnerUserIds[nextIdx]
                     copy(activePartnerIndex = nextIdx, activeUserId = partnerUserIds[nextIdx])
                 } else this
@@ -795,7 +908,7 @@ class LocalWorkoutEngine(
             if (nextUserId == null) {
                 // Not Work-In: the set ends here. Work-In with another lifter picked meanwhile:
                 // nothing changes, their set and weight are theirs.
-                if (!workIn) resetReps()
+                if (!keepCurrentReps) resetReps()
             } else {
                 // Ends the logged set right after the rotation, before anything suspends.
                 resetReps()
@@ -804,8 +917,9 @@ class LocalWorkoutEngine(
                 beforeWorkInPartnerWeightForTest?.invoke()
                 val partnerTargetLb = partnerTargetLb(nextUserId, exerciseId, safeWeight, mode, modifierPct, rememberedPartnerWeightLb)
                 val setLifterWeight = daemonSetLifterWeight
-                if (setLifterWeight != null) setLifterWeight(nextUserId, partnerTargetLb, mode, modifierPct, partnerWeightStillValid)
-                else daemonSetWeight(partnerTargetLb, mode, modifierPct)
+                val stillValid = { workInRevision() == revision && partnerWeightStillValid() }
+                if (setLifterWeight != null) setLifterWeight(nextUserId, partnerTargetLb, mode, modifierPct, stillValid)
+                else if (stillValid()) daemonSetWeight(partnerTargetLb, mode, modifierPct)
                 rotation = PartnerRotation(nextUserId, partnerTargetLb)
             }
         }
@@ -953,9 +1067,14 @@ class LocalWorkoutEngine(
      * device and pushes it back.
      */
     suspend fun completeSession(sessionId: String, keepLive: Boolean = false, onSaved: () -> Unit = {}): WorkoutSession? {
-        val completed = db.markSessionCompleted(sessionId, keepLive, onCommitted = {
-            synchronized(stateLock) { if (sessionId in heldSessionIds) completedHeldIds += sessionId }
-        }) ?: run {
+        val completed = db.markSessionCompleted(
+            sessionId = sessionId,
+            keepLive = keepLive,
+            heartRate = heartRateForSession(sessionId),
+            onCommitted = {
+                synchronized(stateLock) { if (sessionId in heldSessionIds) completedHeldIds += sessionId }
+            }
+        ) ?: run {
             // Missing or deleted: nothing to finish and no completion event or hook, but a stale
             // reference to it as the active workout is still dropped, and its current set with it.
             // Whether it was active is read in the same locked step as the clear, as below.
@@ -1305,6 +1424,8 @@ class LocalWorkoutEngine(
         const val SETTING_SYNC_CURSOR_MS = "last_sync_cursor_ms"
         const val SETTING_INITIAL_SERVER_IMPORT_DONE = "initial_server_import_done"
         const val SETTING_AUTO_COMPLETE_TIMER_PREFIX = "auto_complete_set_timer_sec:"
+        const val SETTING_REST_TIMER_ENABLED_PREFIX = "rest_timer_enabled:"
+        const val SETTING_DEFAULT_REST_SEC_PREFIX = "default_rest_sec:"
         const val MAX_EXERCISE_NOTES_LENGTH = 500
         const val SETTING_PREFERRED_ACCESSORY_PREFIX = "preferred_accessory:"
     }

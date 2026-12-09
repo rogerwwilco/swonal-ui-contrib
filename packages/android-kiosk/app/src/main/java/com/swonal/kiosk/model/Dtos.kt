@@ -1,6 +1,8 @@
 package com.swonal.kiosk.model
 
 import kotlinx.serialization.KSerializer
+import com.swonal.kiosk.heartrate.HeartRateLiveSnapshot
+import com.swonal.kiosk.heartrate.HeartRateSummary
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
@@ -322,9 +324,11 @@ data class SharedSessionState(
 data class AppStateResponse(
     val sessionState: SharedSessionState = SharedSessionState(),
     val daemonConnected: Boolean = false,
+    val experimentalModesEnabled: Boolean = false,
     val users: List<User> = emptyList(),
     val exercises: List<Exercise> = emptyList(),
-    val templates: List<WorkoutTemplate> = emptyList()
+    val templates: List<WorkoutTemplate> = emptyList(),
+    val heartRate: HeartRateLiveSnapshot? = null
 )
 
 @Serializable
@@ -371,7 +375,8 @@ data class WorkoutSession(
     val completedAt: String? = null,
     val totalVolume: Double = 0.0,
     val template: SessionTemplateSummary? = null,
-    val setLogs: List<SetLog> = emptyList()
+    val setLogs: List<SetLog> = emptyList(),
+    val heartRateSummary: HeartRateSummary? = null
 )
 
 @Serializable

@@ -1,5 +1,6 @@
 package com.swonal.kiosk.ui.dialogs
 
+import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.LayoutInflater
@@ -7,11 +8,19 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
+import androidx.lifecycle.lifecycleScope
+import com.swonal.kiosk.heartrate.HeartRateZones
 import com.swonal.kiosk.model.PrHit
 import com.swonal.kiosk.model.SwonalJson
 import com.swonal.kiosk.model.Units
 import com.swonal.kiosk.model.WorkoutSession
 import com.swonal.kiosk.theme.SwonalFonts
+import com.swonal.kiosk.util.LocalBackupExporter
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -159,6 +168,79 @@ class PostWorkoutSummaryDialog : BaseSwonalDialog() {
             }
             content.addView(prCard)
         }
+        AwardsSummaryCard.attach(this, content, session, repo, p)
+
+        session.heartRateSummary?.let { hr ->
+            val hrCard = LinearLayout(requireContext()).apply {
+                orientation = LinearLayout.VERTICAL
+                background = p.elevatedPillDrawable(d, 14f, interactive = false)
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(4)
+                    bottomMargin = dp(10)
+                }
+            }
+            hrCard.addView(TextView(requireContext()).apply {
+                text = "HEART RATE SUMMARY"
+                textSize = 11f
+                typeface = SwonalFonts.interExtraBold(requireContext())
+                setTextColor(p.textMuted)
+            })
+            val monitoredSec = (hr.monitoredMs / 1000L).coerceAtLeast(0L)
+            hrCard.addView(TextView(requireContext()).apply {
+                text = "♥ Avg ${hr.averageBpm} BPM  •  Peak ${hr.peakBpm} BPM  •  ${Units.formatDurationHuman(monitoredSec)}"
+                textSize = 14f
+                typeface = SwonalFonts.monoExtraBold(requireContext())
+                fontFeatureSettings = "tnum"
+                setTextColor(p.textPrimary)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(4) }
+            })
+            val totalZoneMs = hr.zoneMs.sum().coerceAtLeast(1L)
+            val zoneParts = hr.zoneMs.mapIndexedNotNull { idx, ms ->
+                if (ms <= 0L) null else "Z${idx + 1} ${Units.formatDurationHuman(ms / 1000L)} (${((ms * 100.0) / totalZoneMs).roundToInt()}%)"
+            }
+            if (zoneParts.isNotEmpty()) {
+                hrCard.addView(TextView(requireContext()).apply {
+                    text = zoneParts.joinToString("  •  ")
+                    textSize = 11.5f
+                    typeface = SwonalFonts.monoBold(requireContext())
+                    setTextColor(p.textMuted)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(6) }
+                })
+                // Visual 5-zone proportion bar
+                val bar = LinearLayout(requireContext()).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        dp(8)
+                    ).apply { topMargin = dp(8) }
+                }
+                hr.zoneMs.forEachIndexed { idx, ms ->
+                    if (ms > 0L) {
+                        bar.addView(View(requireContext()).apply {
+                            background = GradientDrawable().apply {
+                                cornerRadius = 4f * d
+                                setColor(Color.parseColor(HeartRateZones.zoneColorHex(idx + 1)))
+                            }
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, ms.toFloat()).apply {
+                                if (idx < 4) marginEnd = dp(2)
+                            }
+                        })
+                    }
+                }
+                hrCard.addView(bar)
+            }
+            content.addView(hrCard)
+        }
 
         val muscleVols = ownSets
             .groupBy { it.exercise?.muscleGroup ?: "Other" }
@@ -226,8 +308,7 @@ class PostWorkoutSummaryDialog : BaseSwonalDialog() {
         root.addView(wrapScrollable(content, 460))
 
         // Footer: CSV & JSON Export + Done CTA
-        val baseServer = ui.localWebServerUrl.trimEnd('/')
-        val uidQuery = "?userId=${session.userId}"
+        val appContext = requireContext().applicationContext
         val footerRow = LinearLayout(requireContext()).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -235,20 +316,48 @@ class PostWorkoutSummaryDialog : BaseSwonalDialog() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(12) }
         }
-        footerRow.addView(makePillButton("CSV") {
-            openSafeHttpUrl("$baseServer/api/export/sessions.csv$uidQuery")
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(46)).apply {
-                marginEnd = dp(8)
+        fun addExportButton(label: String, ext: String, fetchContent: suspend () -> String) {
+            lateinit var btn: TextView
+            btn = makePillButton(label) {
+                if (!btn.isEnabled) return@makePillButton
+                btn.isEnabled = false
+                btn.alpha = 0.55f
+                viewLifecycleOwner.lifecycleScope.launch {
+                    val result = try {
+                        val content = withContext(Dispatchers.IO) { fetchContent() }
+                        LocalBackupExporter.saveTextExport(appContext, "swonal-workouts", ext, content)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Result.failure(t)
+                    }
+                    if (!isAdded) return@launch
+                    btn.isEnabled = true
+                    btn.alpha = 1f
+                    result.onSuccess { file ->
+                        val size = LocalBackupExporter.formatFileSize(file.length())
+                        Toast.makeText(
+                            requireContext(),
+                            "Saved ${file.name} ($size) to ${file.parent}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            requireContext(),
+                            "Export $label failed: ${err.message ?: "unknown error"}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(46)).apply {
+                    marginEnd = dp(8)
+                }
             }
-        })
-        footerRow.addView(makePillButton("JSON") {
-            openSafeHttpUrl("$baseServer/api/export/sessions.json$uidQuery")
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(46)).apply {
-                marginEnd = dp(8)
-            }
-        })
+            footerRow.addView(btn)
+        }
+        addExportButton("CSV", "csv") { repo.localEngine.exportSessionsCsv(session.userId) }
+        addExportButton("JSON", "json") { repo.localEngine.exportSessionsJson(session.userId) }
         footerRow.addView(makeAccentButton("Done — Return to Ready") {
             dismiss()
         }.apply {

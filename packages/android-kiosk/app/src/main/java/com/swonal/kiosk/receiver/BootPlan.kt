@@ -230,15 +230,21 @@ object BootPlanner {
      * - Setting on: take over only when the probe positively found the daemon; [DaemonPresence.NOT_FOUND]
      *   and [DaemonPresence.UNKNOWN] change nothing about the motor.
      */
-    fun plan(daemon: DaemonPresence, takeOverMotor: Boolean, keepWifiAdb: Boolean): BootPlan {
+    fun plan(
+        daemon: DaemonPresence,
+        takeOverMotor: Boolean,
+        keepWifiAdb: Boolean,
+        stockTonalDisabled: Boolean = false
+    ): BootPlan {
         val commands = mutableListOf<String>()
         // ADB off: leave the adb props alone rather than actively turning ADB off, so a
         // setting change can never lock someone out of their recovery path.
         if (keepWifiAdb) commands += KEEP_WIFI_ADB
 
         val outcome = when {
-            !takeOverMotor -> {
-                // pm disable persists across reboots, so turning the setting off has to undo it.
+            !takeOverMotor && !stockTonalDisabled -> {
+                // pm disable persists across reboots, so turning the setting off has to undo it
+                // unless the user explicitly disabled Stock Tonal at the system level.
                 // Port permissions are left as they are; the stock service manages its own access.
                 commands += RETURN_MOTOR_TO_STOCK
                 MotorBootOutcome.RETURNED_TO_STOCK

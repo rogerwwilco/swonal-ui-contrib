@@ -71,10 +71,26 @@ object Units {
         return limits.clamp(nextLb)
     }
 
+    val EXPERIMENTAL_DYNAMIC_MODES: Set<String> = setOf(
+        "bell_eccentric",
+        "reverse_chains_eccentric",
+        "chains_eccentric",
+        "quadratic_eccentric",
+        "perturbation",
+        "reverse_chains",
+        "eccentric_reduction"
+    )
+
+    fun isExperimentalMode(mode: String): Boolean =
+        mode.lowercase(Locale.US) in EXPERIMENTAL_DYNAMIC_MODES
+
+    fun modeSupportsModifier(mode: String): Boolean {
+        val norm = mode.lowercase(Locale.US)
+        return norm in setOf("eccentric", "chains", "smart_flex") || norm in EXPERIMENTAL_DYNAMIC_MODES
+    }
+
     fun dynamicModeDefaultPct(mode: String): Int = when (mode.lowercase(Locale.US)) {
-        "eccentric" -> 25
-        "chains" -> 25
-        "smart_flex" -> 25
+        "eccentric", "chains", "smart_flex", in EXPERIMENTAL_DYNAMIC_MODES -> 25
         else -> 0
     }
 
@@ -93,7 +109,7 @@ object Units {
 
     fun effectiveModifierPct(mode: String, modifierPct: Int): Int {
         return when (mode.lowercase(Locale.US)) {
-            "eccentric", "smart_flex" -> modifierPct.coerceIn(0, 60)
+            "eccentric", "smart_flex", in EXPERIMENTAL_DYNAMIC_MODES -> modifierPct.coerceIn(0, 60)
             "chains" -> modifierPct.coerceIn(0, 100)
             else -> 0
         }
@@ -101,7 +117,7 @@ object Units {
 
     fun clampModifierPctForMode(mode: String, pct: Int): Int {
         return when (mode.lowercase(Locale.US)) {
-            "eccentric", "smart_flex" -> pct.coerceIn(5, 60)
+            "eccentric", "smart_flex", in EXPERIMENTAL_DYNAMIC_MODES -> pct.coerceIn(5, 60)
             "chains" -> pct.coerceIn(5, 100)
             else -> 0
         }

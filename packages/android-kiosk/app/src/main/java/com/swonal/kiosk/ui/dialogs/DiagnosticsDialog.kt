@@ -15,7 +15,10 @@ import com.swonal.kiosk.model.Units
 import com.swonal.kiosk.net.SwonalPreferences
 import com.swonal.kiosk.service.StockOverlayService
 import com.swonal.kiosk.theme.SwonalFonts
+import com.swonal.kiosk.util.LocalBackupExporter
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Hardware & Diagnostics Dialog:
@@ -180,8 +183,6 @@ class DiagnosticsDialog : BaseSwonalDialog() {
             ).apply { bottomMargin = dp(8) }
         })
 
-        val baseLocalWeb = ui.localWebServerUrl.trimEnd('/')
-        val uidQuery = ui.activeUser?.id?.let { "?userId=$it" }.orEmpty()
         val exportRow = LinearLayout(requireContext()).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -189,19 +190,61 @@ class DiagnosticsDialog : BaseSwonalDialog() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(8) }
         }
-        listOf(
-            "Export CSV" to "$baseLocalWeb/api/export/sessions.csv$uidQuery",
-            "Export JSON" to "$baseLocalWeb/api/export/sessions.json$uidQuery",
-            "Backup DB" to "$baseLocalWeb/api/admin/backup/db"
-        ).forEachIndexed { idx, (label, url) ->
-            exportRow.addView(makePillButton(label) {
-                openSafeHttpUrl(url, label)
+        fun addExportButton(label: String, isLast: Boolean, exporter: suspend () -> Result<java.io.File>) {
+            lateinit var btn: TextView
+            btn = makePillButton(label) {
+                if (!btn.isEnabled) return@makePillButton
+                btn.isEnabled = false
+                btn.alpha = 0.55f
+                btn.text = "Saving..."
+                viewLifecycleOwner.lifecycleScope.launch {
+                    val result = try {
+                        exporter()
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Result.failure(t)
+                    }
+                    if (!isAdded) return@launch
+                    btn.isEnabled = true
+                    btn.alpha = 1f
+                    btn.text = label
+                    result.onSuccess { file ->
+                        val size = LocalBackupExporter.formatFileSize(file.length())
+                        Toast.makeText(
+                            requireContext(),
+                            "Saved ${file.name} ($size) to ${file.parent}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            requireContext(),
+                            "$label failed: ${err.message ?: "unknown error"}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
             }.apply {
                 textSize = 11.5f
                 layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply {
-                    if (idx < 2) marginEnd = dp(6)
+                    if (!isLast) marginEnd = dp(6)
                 }
-            })
+            }
+            exportRow.addView(btn)
+        }
+        val appContext = requireContext().applicationContext
+        addExportButton("Export CSV", isLast = false) {
+            val uid = repo.uiStateFlow.value.activeUser?.id
+            val csv = withContext(Dispatchers.IO) { repo.localEngine.exportSessionsCsv(uid) }
+            LocalBackupExporter.saveTextExport(appContext, "swonal-workouts", "csv", csv)
+        }
+        addExportButton("Export JSON", isLast = false) {
+            val uid = repo.uiStateFlow.value.activeUser?.id
+            val json = withContext(Dispatchers.IO) { repo.localEngine.exportSessionsJson(uid) }
+            LocalBackupExporter.saveTextExport(appContext, "swonal-workouts", "json", json)
+        }
+        addExportButton("Backup DB", isLast = true) {
+            LocalBackupExporter.saveBackupDb(appContext, repo.localEngine)
         }
         content.addView(exportRow)
 
@@ -217,12 +260,22 @@ class DiagnosticsDialog : BaseSwonalDialog() {
                 when (res) {
                     is com.swonal.kiosk.net.UpdateCheckResult.UpdateAvailable -> {
                         checkUpdateBtn.text = "Update Available: v${res.info.versionName} →"
+                        if (repo.isWeightCurrentlyEngaged()) {
+                            Toast.makeText(
+                                requireContext(),
+                                "Disengage weight before installing updates",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            return@launch
+                        }
                         val fm = parentFragmentManager
                         if (fm.isStateSaved) return@launch
                         dismiss()
-                        if (fm.findFragmentByTag("app_update") == null) {
-                            UpdateDialog.newInstance(res.info).show(fm, "app_update")
+                        val existing = fm.findFragmentByTag("app_update")
+                        if (existing != null) {
+                            runCatching { fm.beginTransaction().remove(existing).commitNowAllowingStateLoss() }
                         }
+                        UpdateDialog.newInstance(res.info).show(fm, "app_update")
                     }
                     is com.swonal.kiosk.net.UpdateCheckResult.UpToDate -> {
                         checkUpdateBtn.text = "Swonal v${res.currentVersion} is up to date ✓"

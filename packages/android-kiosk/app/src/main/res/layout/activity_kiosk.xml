@@ -74,6 +74,31 @@
                     android:textStyle="bold" />
             </LinearLayout>
 
+            <!-- Audio controls (DEVICE volume + Voice) behind a button: only with the lifter's audio
+                 layout on "Speaker button". A 48dp touch target; its background is inset 4dp in code
+                 and the negative margins take the extra 4dp each side back, so it looks and sits like
+                 the 40dp buttons beside it and the top bar keeps its height. -->
+            <FrameLayout
+                android:id="@+id/btnAudioControls"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:layout_marginStart="4dp"
+                android:layout_marginTop="-4dp"
+                android:layout_marginEnd="-4dp"
+                android:layout_marginBottom="-4dp"
+                android:clickable="true"
+                android:contentDescription="Volume and voice"
+                android:focusable="true"
+                android:visibility="gone">
+
+                <ImageView
+                    android:id="@+id/ivAudioControls"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:layout_gravity="center"
+                    android:src="@drawable/ic_volume" />
+            </FrameLayout>
+
             <!-- Companion Phone QR Trigger -->
             <LinearLayout
                 android:id="@+id/btnCompanionQr"
@@ -1086,6 +1111,7 @@
 
             <!-- Left Column: Form Symmetry & Balance -->
             <LinearLayout
+                android:id="@+id/symmetryColumn"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_marginEnd="14dp"
@@ -1175,6 +1201,7 @@
 
             <!-- Right Column: Velocity & Fatigue (VBT) -->
             <LinearLayout
+                android:id="@+id/velocityColumn"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="14dp"
@@ -1318,30 +1345,71 @@
                     <LinearLayout
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:gravity="bottom"
+                        android:gravity="center_vertical"
                         android:orientation="horizontal">
 
+                        <!-- −1 / +1: correct a rep the board missed (short moves such as calf raises) or
+                             miscounted, while a set is live or its count is held. Both sit at the deck's
+                             left edge, with the count between them and Complete & Log Set, so a tap that
+                             misses either lands on the count, never on the log button. -->
                         <TextView
-                            android:id="@+id/tvCompletedReps"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
+                            android:id="@+id/btnRepMinus"
+                            android:layout_width="48dp"
+                            android:layout_height="48dp"
+                            android:clickable="true"
+                            android:contentDescription="Remove a rep from this set"
+                            android:enabled="false"
+                            android:focusable="true"
                             android:fontFamily="monospace"
-                            android:includeFontPadding="false"
-                            android:text="0"
-                            android:textSize="44sp"
+                            android:gravity="center"
+                            android:text="−1"
+                            android:textSize="15sp"
                             android:textStyle="bold" />
 
                         <TextView
-                            android:id="@+id/tvTargetReps"
+                            android:id="@+id/btnRepPlus"
+                            android:layout_width="48dp"
+                            android:layout_height="48dp"
+                            android:layout_marginStart="8dp"
+                            android:clickable="true"
+                            android:contentDescription="Add a rep the counter missed"
+                            android:enabled="false"
+                            android:focusable="true"
+                            android:fontFamily="monospace"
+                            android:gravity="center"
+                            android:text="+1"
+                            android:textSize="15sp"
+                            android:textStyle="bold" />
+
+                        <LinearLayout
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:layout_marginStart="4dp"
-                            android:layout_marginBottom="4dp"
-                            android:fontFamily="monospace"
-                            android:text="/ 10"
-                            android:textSize="22sp"
-                            android:textStyle="bold"
-                            android:visibility="gone" />
+                            android:layout_marginStart="14dp"
+                            android:gravity="bottom"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:id="@+id/tvCompletedReps"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:fontFamily="monospace"
+                                android:includeFontPadding="false"
+                                android:text="0"
+                                android:textSize="44sp"
+                                android:textStyle="bold" />
+
+                            <TextView
+                                android:id="@+id/tvTargetReps"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginStart="4dp"
+                                android:layout_marginBottom="4dp"
+                                android:fontFamily="monospace"
+                                android:text="/ 10"
+                                android:textSize="22sp"
+                                android:textStyle="bold"
+                                android:visibility="gone" />
+                        </LinearLayout>
                     </LinearLayout>
                 </LinearLayout>
 
@@ -1535,6 +1603,134 @@
                     android:textStyle="bold" />
             </LinearLayout>
 
+            <!-- Experimental Tonal V1 Firmware ROM Modes (hidden unless opted in under Admin & System) -->
+            <HorizontalScrollView
+                android:id="@+id/experimentalModesRow"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginTop="6dp"
+                android:scrollbars="none"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/tvExperimentalModesBadge"
+                        android:layout_width="wrap_content"
+                        android:layout_height="24dp"
+                        android:layout_marginEnd="8dp"
+                        android:gravity="center"
+                        android:letterSpacing="0.06"
+                        android:paddingStart="8dp"
+                        android:paddingEnd="8dp"
+                        android:text="EXP"
+                        android:textColor="#FBBF24"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnModeBellEccentric"
+                        android:layout_width="wrap_content"
+                        android:layout_height="match_parent"
+                        android:layout_marginEnd="6dp"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
+                        android:text="Bell + Ecc"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnModeRevChainsEcc"
+                        android:layout_width="wrap_content"
+                        android:layout_height="match_parent"
+                        android:layout_marginEnd="6dp"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
+                        android:text="Rev Chains + Ecc"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnModeChainsEcc"
+                        android:layout_width="wrap_content"
+                        android:layout_height="match_parent"
+                        android:layout_marginEnd="6dp"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
+                        android:text="Chains + Ecc"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnModeQuadEcc"
+                        android:layout_width="wrap_content"
+                        android:layout_height="match_parent"
+                        android:layout_marginEnd="6dp"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
+                        android:text="Quad + Ecc"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnModePerturbation"
+                        android:layout_width="wrap_content"
+                        android:layout_height="match_parent"
+                        android:layout_marginEnd="6dp"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
+                        android:text="Perturbation"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnModeRevChains"
+                        android:layout_width="wrap_content"
+                        android:layout_height="match_parent"
+                        android:layout_marginEnd="6dp"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
+                        android:text="Rev Chains"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnModeEccReduction"
+                        android:layout_width="wrap_content"
+                        android:layout_height="match_parent"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
+                        android:text="Ecc Reduction"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+            </HorizontalScrollView>
+
             <!-- Dynamic Mode Modifier % / Extra Load Control Row (Eccentric / Chains / Smart Flex) -->
             <LinearLayout
                 android:id="@+id/modifierControlRow"
@@ -1592,6 +1788,23 @@
                     android:textSize="11.5sp"
                     android:textStyle="bold" />
             </LinearLayout>
+
+            <!-- Heart Rate & Wearable Live Pill -->
+            <TextView
+                android:id="@+id/btnHeartRatePill"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:fontFamily="monospace"
+                android:gravity="center"
+                android:minHeight="48dp"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="10dp"
+                android:text="♥ Heart Rate · Tap to Connect Wearable"
+                android:textSize="13sp"
+                android:textStyle="bold" />
 
             <!-- Conditional Inline AI Coach Bar -->
             <LinearLayout
@@ -1882,8 +2095,11 @@
                 </LinearLayout>
             </LinearLayout>
 
-            <!-- Row 2: Tonal Device Hardware Volume (Spotify speaker & volume hidden for now) -->
+            <!-- Row 2: Tonal Device Hardware Volume (Spotify speaker & volume hidden for now).
+                 With the lifter's audio layout on "Speaker button" this row moves into a small popup
+                 under the top bar while it is open. -->
             <LinearLayout
+                android:id="@+id/deviceVolumeRow"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="0dp"
@@ -2005,6 +2221,34 @@
                         android:layout_height="wrap_content"
                         android:layout_marginStart="6dp"
                         android:text="Voice"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <!-- Conduit-Style Live Agent Call Pill -->
+                <LinearLayout
+                    android:id="@+id/btnCallAgent"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:layout_marginStart="8dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="12dp">
+
+                    <ImageView
+                        android:id="@+id/ivCallAgent"
+                        android:layout_width="14dp"
+                        android:layout_height="14dp"
+                        android:src="@drawable/ic_mic" />
+
+                    <TextView
+                        android:id="@+id/tvCallAgent"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:text="Call Agent"
                         android:textSize="11.5sp"
                         android:textStyle="bold" />
                 </LinearLayout>

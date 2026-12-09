@@ -1,6 +1,47 @@
 import { WeightUnit } from './utils/units';
 
-export type DynamicMode = 'standard' | 'eccentric' | 'chains' | 'spotter' | 'burnout' | 'smart_flex';
+export type ExperimentalDynamicMode =
+  | 'bell_eccentric'
+  | 'reverse_chains_eccentric'
+  | 'chains_eccentric'
+  | 'quadratic_eccentric'
+  | 'perturbation'
+  | 'reverse_chains'
+  | 'eccentric_reduction';
+
+export type DynamicMode =
+  | 'standard'
+  | 'eccentric'
+  | 'chains'
+  | 'spotter'
+  | 'burnout'
+  | 'smart_flex'
+  | ExperimentalDynamicMode;
+
+export const EXPERIMENTAL_DYNAMIC_MODES: Array<{
+  id: ExperimentalDynamicMode;
+  label: string;
+  defaultPct: number;
+  description: string;
+}> = [
+  { id: 'bell_eccentric', label: 'Bell + Ecc', defaultPct: 25, description: 'Bell curve with eccentric load (ROM 1)' },
+  { id: 'reverse_chains_eccentric', label: 'Rev Chains + Ecc', defaultPct: 25, description: 'Reverse chains with eccentric load (ROM 2)' },
+  { id: 'chains_eccentric', label: 'Chains + Ecc', defaultPct: 25, description: 'Chains with eccentric load (ROM 3)' },
+  { id: 'quadratic_eccentric', label: 'Quad + Ecc', defaultPct: 25, description: 'Quadratic ascending curve with eccentric load (ROM 5)' },
+  { id: 'perturbation', label: 'Perturbation', defaultPct: 25, description: 'Oscillating stability perturbation load (ROM 6)' },
+  { id: 'reverse_chains', label: 'Rev Chains', defaultPct: 25, description: 'Heavier at bottom, lighter at full extension (ROM 7)' },
+  { id: 'eccentric_reduction', label: 'Ecc Reduction', defaultPct: 25, description: 'Reduces resistance during lowering phase (ROM 8)' },
+];
+
+const EXPERIMENTAL_MODE_SET = new Set<string>(EXPERIMENTAL_DYNAMIC_MODES.map((m) => m.id));
+
+export function isExperimentalMode(mode: string): boolean {
+  return EXPERIMENTAL_MODE_SET.has(mode);
+}
+
+export function modeSupportsModifier(mode: string): boolean {
+  return mode === 'eccentric' || mode === 'chains' || mode === 'smart_flex' || EXPERIMENTAL_MODE_SET.has(mode);
+}
 export type AccessoryType = 'HANDLES' | 'BAR' | 'ROPE' | 'ANKLE_STRAPS' | 'BODYWEIGHT';
 export type BlockType = 'WARMUP' | 'STRAIGHT_SET' | 'SUPERSET' | 'CIRCUIT';
 
@@ -111,6 +152,30 @@ export interface SetLogEntry {
   };
 }
 
+export interface HeartRateZones {
+  lowerBounds: [number, number, number, number];
+}
+
+export interface HeartRateLive {
+  bpm: number;
+  zone: number;
+  zoneName: string;
+  source: string;
+  sensorName?: string | null;
+  userId?: string | null;
+  updatedAt: string;
+  expiresInMs?: number;
+}
+
+export interface HeartRateSummary {
+  averageBpm: number;
+  peakBpm: number;
+  sampleCount: number;
+  monitoredMs: number;
+  zoneMs: number[];
+  zones?: HeartRateZones | null;
+}
+
 export interface WorkoutSession {
   id: string;
   userId: string;
@@ -120,6 +185,7 @@ export interface WorkoutSession {
   totalVolume: number;
   template?: { name: string } | null;
   setLogs?: SetLogEntry[];
+  heartRateSummary?: HeartRateSummary | null;
 }
 
 export interface CableTelemetry {

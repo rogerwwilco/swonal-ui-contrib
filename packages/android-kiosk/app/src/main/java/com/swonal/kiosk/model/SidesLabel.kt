@@ -55,6 +55,16 @@ object SidesLabel {
         else -> "UP NEXT"
     }
 
+    /**
+     * The Up next card's one line when the lifter set it to Compact (no heading, no meta): "Next: Bench Press",
+     * with the sides word ahead of the name ("Next · one side: Pallof Press"), which is cut off first.
+     */
+    fun compactUpNextTitle(name: String, sides: String?): String = when (sides) {
+        ExerciseFields.SIDES_ALTERNATING -> "Next · alternating: $name"
+        ExerciseFields.SIDES_ONE_SIDE -> "Next · one side: $name"
+        else -> "Next: $name"
+    }
+
     /** The routine set line under the exercise name. */
     fun setLine(step: RoutineStep, sides: String?): String =
         "Set ${step.setNumber} of ${step.totalSetsInItem} • Target ${repsText(step.targetReps, sides)}"

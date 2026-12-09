@@ -21,7 +21,7 @@ class HistoryDeleteDialog : HistoryModalDialog() {
         root.addView(bodyText(args.getString(ARG_DETAIL).orEmpty()).apply {
             setTextColor(palette.textPrimary)
         })
-        root.addView(bodyText("Totals and PRs are recalculated. You can undo for a few seconds."))
+        root.addView(bodyText("Totals, PRs and awards are recalculated. You can undo for a few seconds."))
         root.addView(actionRow("Delete", destructive = true) {
             confirm(Bundle().apply {
                 putString(HistoryEditor.KEY_KIND, kind.name)

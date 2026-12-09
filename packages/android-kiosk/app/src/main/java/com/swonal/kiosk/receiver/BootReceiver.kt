@@ -54,6 +54,7 @@ class BootReceiver : BroadcastReceiver() {
 
         override val takeOverMotor: Boolean get() = prefs.takeOverMotorOnBoot
         override val keepWifiAdb: Boolean get() = prefs.keepWifiAdbOnBoot
+        override val stockTonalDisabled: Boolean get() = prefs.stockTonalDisabled
 
         override fun launchKiosk() = launchKiosk(context)
 

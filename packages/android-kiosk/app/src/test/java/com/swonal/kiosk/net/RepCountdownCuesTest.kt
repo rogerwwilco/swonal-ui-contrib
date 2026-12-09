@@ -235,4 +235,31 @@ class RepCountdownCuesTest {
         lift(repo, listOf(2, 3)) // the V1 reports its first rep late: 0 then 2
         assertEquals(listOf(Cue.REP_TARGET_REACHED, Cue.REP_COMPLETE), played.repCues())
     }
+
+    @Test
+    fun `a manual +1 moves the countdown - cues follow the corrected count, taps play no rep cue`() = withRepo { repo, played ->
+        startRoutine(repo, targetReps = 5)
+        lift(repo, listOf(1, 2)) // REP, REP
+        // The board missed a rep: +1 makes the count 3, the screen's "3 / 5". The tap itself plays
+        // no rep cue (the button's own click is the UI's).
+        repo.adjustSetReps(+1)
+        assertEquals(3, repo.setRepCountFlow.value)
+        assertEquals(listOf(Cue.REP_COMPLETE, Cue.REP_COMPLETE), played.repCues())
+        // Board 3 is the corrected 4: closing in. Board 4 is the corrected 5: the target rep.
+        repo.handleLocalTelemetryFrame(TelemetryFrame(weightEnabled = true, repCount = 3))
+        repo.handleLocalTelemetryFrame(TelemetryFrame(weightEnabled = true, repCount = 4))
+        assertEquals(
+            listOf(Cue.REP_COMPLETE, Cue.REP_COMPLETE, Cue.REP_CLOSING_IN, Cue.REP_TARGET_REACHED),
+            played.repCues()
+        )
+        // A −1 tap (back to 4) is silent too. The next board rep brings the count shown back up to
+        // the target, so it plays the target cue again, as the screen reads "5 / 5" again.
+        repo.adjustSetReps(-1)
+        assertEquals(4, repo.setRepCountFlow.value)
+        assertEquals(4, played.repCues().size)
+        repo.handleLocalTelemetryFrame(TelemetryFrame(weightEnabled = true, repCount = 5))
+        assertEquals(5, repo.setRepCountFlow.value)
+        assertEquals(5, played.repCues().size)
+        assertEquals(Cue.REP_TARGET_REACHED, played.repCues().last())
+    }
 }

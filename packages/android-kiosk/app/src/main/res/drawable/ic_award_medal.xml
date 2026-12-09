@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Award medal for the celebration overlay: flat disc with a star on a two-strap ribbon.
+     Drawn in greys only: the overlay multiplies it by the theme's award gold (AwardColors.GOLD), so
+     white comes out gold and each grey a darker shade of it. The overlay rasterizes it once into a
+     bitmap and shines the disc (center 12,15; face radius 6.5): keep the disc there if redrawn. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Ribbon straps (behind the disc). -->
+    <path android:fillColor="#FFB4B4B4" android:pathData="M6.5,1H10.5L13.5,9H9.5Z"/>
+    <path android:fillColor="#FFD2D2D2" android:pathData="M17.5,1H13.5L10.5,9H14.5Z"/>
+    <!-- Disc with a darker rim. -->
+    <path android:fillColor="#FFEBEBEB" android:strokeColor="#FFBEBEBE" android:strokeWidth="1"
+        android:pathData="M4.5,15a7.5,7.5 0,1 0,15 0a7.5,7.5 0,1 0,-15 0z"/>
+    <!-- Inner ring. -->
+    <path android:strokeColor="#FFD2D2D2" android:strokeWidth="0.75"
+        android:pathData="M6.75,15a5.25,5.25 0,1 0,10.5 0a5.25,5.25 0,1 0,-10.5 0z"/>
+    <!-- Star: full gold, brighter than the disc. -->
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M12,11.7L12.79,13.91L15.14,13.98L13.28,15.42L13.94,17.67L12,16.35L10.06,17.67L10.72,15.42L8.86,13.98L11.21,13.91Z"/>
+</vector>

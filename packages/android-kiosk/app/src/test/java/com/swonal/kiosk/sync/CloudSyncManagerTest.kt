@@ -431,4 +431,80 @@ class CloudSyncManagerTest {
         assertEquals(53.3, prs["ex-real"]?.oneRepMaxEst)
         assertEquals(40.0, prs["ex-real"]?.maxWeightLb)
     }
+
+    @Test
+    fun `warns without breaking sync when remote server advertises newer syncProtocolVersion`() {
+        val dir = Files.createTempDirectory("swonal-sync-proto-test-").toFile()
+        val memPrefs = MemoryPrefs()
+        val ctx = object : android.content.ContextWrapper(null) {
+            override fun getFilesDir(): File = dir
+            override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = memPrefs
+            override fun getApplicationContext(): Context = this
+        }
+        val prefs = SwonalPreferences(ctx)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val warnings = mutableListOf<String>()
+
+        val mockServer = object : NanoHTTPD("127.0.0.1", 0) {
+            override fun serve(session: IHTTPSession): Response {
+                return when (session.uri) {
+                    "/api/health" -> newFixedLengthResponse(
+                        Response.Status.OK,
+                        "application/json",
+                        """{"status":"ok","syncProtocolVersion":${CloudSyncManager.SYNC_PROTOCOL_VERSION + 1}}"""
+                    )
+                    "/api/sync/push" -> {
+                        val files = HashMap<String, String>()
+                        runCatching { session.parseBody(files) }
+                        newFixedLengthResponse(
+                            Response.Status.OK,
+                            "application/json",
+                            """{"ok":true,"syncProtocolVersion":${CloudSyncManager.SYNC_PROTOCOL_VERSION + 1},"serverTimeMs":2000000,"exerciseIdRemap":{},"acceptedCounts":{}}"""
+                        )
+                    }
+                    "/api/sync/pull" -> newFixedLengthResponse(
+                        Response.Status.OK,
+                        "application/json",
+                        """{"syncProtocolVersion":${CloudSyncManager.SYNC_PROTOCOL_VERSION + 1},"serverTimeMs":2000500,"users":[],"exercises":[],"templates":[],"sessions":[],"setLogs":[],"personalRecords":[],"friends":[]}"""
+                    )
+                    else -> newFixedLengthResponse(Response.Status.NOT_FOUND, "application/json", "{}")
+                }
+            }
+        }
+        mockServer.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+
+        try {
+            prefs.syncMode = SyncMode.SERVER_SYNC
+            prefs.syncServerUrl = "http://127.0.0.1:${mockServer.listeningPort}"
+
+            val db = SwonalDatabase(":memory:", PlaintextTestCipher)
+            val engine = LocalWorkoutEngine(db)
+            val syncManager = CloudSyncManager(
+                db = db,
+                engine = engine,
+                prefs = prefs,
+                scope = scope,
+                onProtocolWarning = { warnings.add(it) }
+            )
+
+            runBlocking {
+                val res = syncManager.syncNow()
+                assertTrue(res.isSuccess) { "Expected syncNow() to succeed, got: ${res.exceptionOrNull()}" }
+            }
+            assertEquals(1, warnings.size)
+            assertTrue(warnings[0].contains("syncProtocolVersion=${CloudSyncManager.SYNC_PROTOCOL_VERSION + 1}"))
+
+            // Matching or absent version should not warn
+            warnings.clear()
+            syncManager.checkRemoteProtocolVersion(null)
+            syncManager.checkRemoteProtocolVersion(CloudSyncManager.SYNC_PROTOCOL_VERSION)
+            assertTrue(warnings.isEmpty())
+
+            syncManager.stop()
+        } finally {
+            scope.cancel()
+            mockServer.stop()
+            dir.deleteRecursively()
+        }
+    }
 }

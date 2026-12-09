@@ -27,6 +27,12 @@ for path in sorted(glob.glob(".github/workflows/*.yml") + [".github/labeler.yml"
 PY
 bash -n scripts/*.sh
 echo "  OK: bash -n scripts/*.sh"
+if command -v actionlint >/dev/null 2>&1; then
+  actionlint -color
+  echo "  OK: actionlint"
+else
+  echo "  (actionlint not installed locally; skipping, CI runs it)"
+fi
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck -S error scripts/*.sh
   echo "  OK: shellcheck -S error scripts/*.sh"
@@ -82,10 +88,17 @@ PY
 )
 
 echo ""
-echo "=== 3/3 Android Kiosk (Unit Tests & Debug Build) ==="
+echo "=== 3/4 Android Kiosk (Unit Tests, API 23 Lint & Debug Build) ==="
 (
   cd "$ROOT_DIR/packages/android-kiosk"
-  ./gradlew :app:testDebugUnitTest :app:assembleDebug --console=plain
+  ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --console=plain
+)
+
+echo ""
+echo "=== 4/4 Wear OS & Health Connect Companion (Unit Tests & Debug/Release APKs) ==="
+(
+  cd "$ROOT_DIR/packages/wear-companion"
+  ./gradlew :shared:test :wear:testDebugUnitTest :mobile:testDebugUnitTest :wear:assembleDebug :mobile:assembleDebug :wear:assembleRelease :mobile:assembleRelease --console=plain
 )
 
 echo ""

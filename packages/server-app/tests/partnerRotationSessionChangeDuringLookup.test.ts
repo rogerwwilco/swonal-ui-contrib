@@ -7,8 +7,8 @@ import { prisma } from '../src/server/db';
 import { createApiRouter } from '../src/server/routes/apiRoutes';
 import { sessionCoordinator } from '../src/server/services/sessionState';
 
-describe('Partner Work-In rotation whose session changes during the partner lookup', () => {
-  it('sends, holds and announces nothing for it, but still tells the logging client a rotation was made', async () => {
+describe('Work-In rotation invalidated during the partner lookup', () => {
+  it.each(['session ended', 'outgoing partner deleted', 'pair stopped and weight changed', 'pair stopped and session ended'])('sends no weight or announcement after %s', async change => {
     const { rotationWeightHold } = await import('../src/server/services/rotationWeight');
     const sent: Array<Record<string, unknown>> = [];
     const broadcasts: Array<Record<string, unknown>> = [];
@@ -34,13 +34,16 @@ describe('Partner Work-In rotation whose session changes during the partner look
     let sessionId = '';
     // The partner's best comes from their live sets (workingMaxWeightLb), so the lookup is the set aggregate for them.
     const realAggregate = prisma.setLog.aggregate.bind(prisma.setLog);
-    // The partner's best is looked up after the rotation to lifter two; the session stops being the active one (a
-    // finish elsewhere) before it returns.
+    // The session ends or the pair is removed after rotation, before the weight is known.
     const spy = vi.spyOn(prisma.setLog, 'aggregate').mockImplementation(((
       args: Parameters<typeof prisma.setLog.aggregate>[0]
     ) => {
       if (JSON.stringify(args.where ?? {}).includes(DEFAULT_USERS.USER_TWO_ID)) {
-        sessionCoordinator.setActiveSession(null);
+        expect(sent.filter(msg => msg.type === 'reset_reps')).toHaveLength(1);
+        if (change.startsWith('pair stopped')) sessionCoordinator.setPartnerMode(false);
+        if (change.endsWith('session ended')) sessionCoordinator.setActiveSession(null);
+        if (change === 'outgoing partner deleted') sessionCoordinator.removeWorkInParticipant(DEFAULT_USERS.USER_ONE_ID);
+        if (change.endsWith('weight changed')) rotationWeightHold.otherSetWeightSent();
       }
       return realAggregate(args);
     }) as unknown as typeof prisma.setLog.aggregate);
@@ -70,7 +73,7 @@ describe('Partner Work-In rotation whose session changes during the partner look
         }),
       });
       expect(setResp.status).toBe(201);
-      const body = (await setResp.json()) as { partnerRotation: unknown; partnerRotationSuperseded: unknown };
+      const body = (await setResp.json()) as { partnerRotation: unknown; partnerRotationSuperseded: unknown; partnerTurnHeld: unknown };
       expect(spy).toHaveBeenCalledWith(
         expect.objectContaining({
           where: expect.objectContaining({
@@ -80,13 +83,13 @@ describe('Partner Work-In rotation whose session changes during the partner look
         })
       );
       expect(sessionCoordinator.getState().activeUserId).toBe(DEFAULT_USERS.USER_TWO_ID);
-      expect(sessionCoordinator.getState().activeSessionId).toBeNull();
+      expect(sessionCoordinator.getState().activeSessionId).toBe(change.endsWith('session ended') ? null : sessionId);
       expect(sent.filter((m) => m.type === 'set_weight')).toEqual([]);
-      expect(sent.some((m) => m.type === 'reset_reps')).toBe(true);
+      expect(sent.filter(m => m.type === 'reset_reps')).toHaveLength(1);
       expect(broadcasts.some((m) => m.type === 'partner_rotated')).toBe(false);
       expect(body.partnerRotation).toBeNull();
-      // The rotation to lifter two was still made: the logging client loads no next step on it.
       expect(body.partnerRotationSuperseded).toBe(true);
+      expect(body.partnerTurnHeld).toBe(false);
       // Nothing was sent for the rotation, so a refusal of some other set_weight is not taken for it.
       expect(
         rotationWeightHold.onDaemonError(

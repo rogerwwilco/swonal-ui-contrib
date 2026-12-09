@@ -55,7 +55,11 @@ class SpotifyAuthRequest(BaseModel):
 
 
 class MaintenanceLockRequest(BaseModel):
-    locked: bool = True
+    locked: bool
+
+
+class ExperimentalModesRequest(BaseModel):
+    enabled: bool
 
 
 class MockBleEventRequest(BaseModel):
@@ -335,6 +339,7 @@ async def get_health():
         # clients can show and clamp the same range the daemon enforces on set_weight.
         "minimum_resistance_lb": motor.min_weight,
         "maximum_resistance_lb": motor.max_weight,
+        "experimental_modes_enabled": motor.experimental_modes_enabled,
     }
 
 
@@ -641,6 +646,14 @@ async def route_motor_maintenance(req: MaintenanceLockRequest):
     if motor is None:
         raise HTTPException(status_code=503, detail="Motor bridge unavailable")
     return await motor.set_maintenance_lock(req.locked)
+
+
+@app.post("/api/motor/experimental-modes")
+async def route_motor_experimental_modes(req: ExperimentalModesRequest):
+    """Enable/disable experimental unverified Tonal V1 firmware ROM curve modes."""
+    if motor is None:
+        raise HTTPException(status_code=503, detail="Motor bridge unavailable")
+    return await motor.set_experimental_modes_enabled(req.enabled)
 
 
 @app.post("/api/adb/reset")

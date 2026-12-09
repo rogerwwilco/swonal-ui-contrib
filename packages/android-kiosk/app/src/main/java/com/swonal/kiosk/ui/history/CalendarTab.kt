@@ -33,10 +33,11 @@ import java.util.TimeZone
 
 /**
  * Calendar tab (design §5): a month grid starting on the lifter's week start, today highlighted,
- * future days greyed, workout days shaded by volume. Tapping a day with one workout opens it; with
- * several, a short list opens over the grid. The list lives inside the History screen's own view,
- * so it closes together with History when weight engages (WEIGHT OFF rule) — it is never a separate
- * window that could outlive the screen.
+ * future days greyed, workout days shaded by volume, and days with an award earned marked with a
+ * medal ([CalendarAwardMedals]). Tapping a day with one workout opens it; with several, a short
+ * list opens over the grid. The list lives inside the History screen's own view, so it closes
+ * together with History when weight engages (WEIGHT OFF rule) — it is never a separate window that
+ * could outlive the screen.
  */
 class CalendarTab : HistoryPage {
     override val title: String = "Calendar"
@@ -46,6 +47,9 @@ class CalendarTab : HistoryPage {
 
     /** The calendar's scroll position, so Back from a workout returns to the same place. */
     private var scrollY = 0
+
+    /** Award medals already read, per lifter (CalendarAwardMedals.kt). */
+    private val awardCache = CalendarAwardCache()
 
     override fun createView(host: HistoryHost, lifterId: String): View = CalendarView(host, lifterId).root
 
@@ -82,6 +86,8 @@ class CalendarTab : HistoryPage {
 
         /** The local date the last load took as today (outline, future days, month arrows). */
         private var shownDayKey = 0
+
+        private val medals = CalendarAwardMedals(host, lifterId, tz, weekStart, awardCache) { root.parent != null }
 
         init {
             val column = LinearLayout(ctx).apply {
@@ -147,6 +153,7 @@ class CalendarTab : HistoryPage {
                 // A lifter or tab switch removes this view; its late result is dropped.
                 if (token != loadToken || root.parent == null) return@launch
                 renderGrid(month, shownMonth, now)
+                if (month != null) medals.refresh(now)
                 val firstRender = renderedToken == 0
                 renderedToken = token
                 grid.alpha = 1f
@@ -167,6 +174,7 @@ class CalendarTab : HistoryPage {
 
         private fun renderGrid(month: CalendarMonth?, shownMonth: Long, now: Long) {
             grid.removeAllViews()
+            medals.forgetCells()
             val todayKey = HistoryCalendar.dayKey(now, tz)
             val cells = CalendarGrid.cells(shownMonth, tz, weekStart)
             for (week in cells.chunked(7)) {
@@ -204,6 +212,7 @@ class CalendarTab : HistoryPage {
                 label.isFocusable = true
                 label.setOnClickListener { openDay(day) }
             }
+            medals.attach(label, dayKey, todayKey, hasWorkout = day != null)
             return label
         }
 

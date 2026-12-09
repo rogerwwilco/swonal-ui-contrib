@@ -20,14 +20,18 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.lifecycleScope
 import com.swonal.kiosk.SwonalApp
 import com.swonal.kiosk.theme.SwonalFonts
 import com.swonal.kiosk.theme.SwonalThemeTokens
+import com.swonal.kiosk.util.LocalBackupExporter
+import kotlinx.coroutines.launch
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
+import org.mozilla.geckoview.WebResponse
 
 /**
  * Embedded in-app WebView screen powered by Mozilla GeckoView 140 ESR (`arm64-v8a`),
@@ -292,6 +296,51 @@ class SwonalWebActivity : AppCompatActivity() {
                 override fun onPageStop(session: GeckoSession, success: Boolean) {
                     runOnUiThread {
                         loadingOverlay.visibility = View.GONE
+                    }
+                }
+            }
+            contentDelegate = object : GeckoSession.ContentDelegate {
+                override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            loadingOverlay.visibility = View.GONE
+                        }
+                    }
+                    val body = response.body
+                    if (body == null) {
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                Toast.makeText(
+                                    this@SwonalWebActivity,
+                                    "Download failed: empty response",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                        return
+                    }
+                    val suggested = LocalBackupExporter.extractFilenameFromHeaders(
+                        response.headers,
+                        response.uri
+                    )
+                    val appCtx = applicationContext
+                    lifecycleScope.launch {
+                        val result = LocalBackupExporter.saveExternalStream(appCtx, suggested, body)
+                        if (isFinishing || isDestroyed) return@launch
+                        result.onSuccess { file ->
+                            val size = LocalBackupExporter.formatFileSize(file.length())
+                            Toast.makeText(
+                                this@SwonalWebActivity,
+                                "Saved ${file.name} ($size) to ${file.parent}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }.onFailure { err ->
+                            Toast.makeText(
+                                this@SwonalWebActivity,
+                                "Download failed: ${err.message ?: "unknown error"}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
                     }
                 }
             }

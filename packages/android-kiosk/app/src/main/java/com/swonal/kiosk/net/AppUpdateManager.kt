@@ -9,21 +9,31 @@ import android.util.Log
 import androidx.core.content.FileProvider
 import com.swonal.kiosk.BuildConfig
 import com.swonal.kiosk.util.RootShell
+import com.swonal.kiosk.util.UrlSecurity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.URI
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -34,8 +44,66 @@ data class AppUpdateInfo(
     val changelogBullets: List<String>,
     val apkDownloadUrl: String,
     val apkSizeBytes: Long,
-    val publishedAt: String
+    val publishedAt: String,
+    val deltaDownloadUrl: String? = null,
+    val deltaSizeBytes: Long = 0L,
+    val deltaFromVersion: String? = null,
+    val deltaAssetName: String? = null,
+    val checksumManifestUrl: String? = null,
+    val daemonDownloadUrl: String? = null,
+    val daemonSizeBytes: Long = 0L
+) {
+    /** True when a smaller BSDIFF40 delta patch matching the currently installed version is available. */
+    val hasDeltaForCurrentVersion: Boolean
+        get() = !deltaDownloadUrl.isNullOrBlank() &&
+            deltaSizeBytes > 0L &&
+            (apkSizeBytes <= 0L || deltaSizeBytes < apkSizeBytes)
+}
+
+data class DeltaChecksumEntry(
+    val fromVersion: String? = null,
+    val fromTag: String? = null,
+    val fromSha256: String,
+    val assetName: String,
+    val sha256: String,
+    val sizeBytes: Long = 0L
 )
+
+data class UpdateChecksums(
+    val fullSha256: String? = null,
+    val fullSizeBytes: Long = 0L,
+    val patchFromVersion: String? = null,
+    val patchFromSha256: String? = null,
+    val patchAssetName: String? = null,
+    val patchSha256: String? = null,
+    val patchSizeBytes: Long = 0L,
+    val deltas: List<DeltaChecksumEntry> = emptyList(),
+    val daemonSha256: String? = null,
+    val daemonSizeBytes: Long = 0L
+) {
+    /**
+     * Finds the verified delta checksum entry matching [assetName], checking the multi-release
+     * [deltas] list first and falling back to the legacy single-delta top-level fields.
+     */
+    fun findDeltaForAsset(assetName: String?): DeltaChecksumEntry? {
+        val target = assetName?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        deltas.firstOrNull { it.assetName.equals(target, ignoreCase = true) }?.let { return it }
+        if (!patchAssetName.isNullOrBlank() &&
+            patchAssetName.equals(target, ignoreCase = true) &&
+            !patchFromSha256.isNullOrBlank() &&
+            !patchSha256.isNullOrBlank()
+        ) {
+            return DeltaChecksumEntry(
+                fromVersion = patchFromVersion,
+                fromSha256 = patchFromSha256,
+                assetName = patchAssetName,
+                sha256 = patchSha256,
+                sizeBytes = patchSizeBytes
+            )
+        }
+        return null
+    }
+}
 
 sealed class UpdateCheckResult {
     data class UpdateAvailable(val info: AppUpdateInfo) : UpdateCheckResult()
@@ -51,13 +119,17 @@ sealed class UpdateInstallResult {
 
 /**
  * Checks GitHub Releases for newer Swonal Kiosk APKs, parses human-readable changelog bullets,
- * downloads the verified APK over HTTPS (using bundled modern root CAs on Android 6.0),
+ * downloads either an incremental BSDIFF40 delta patch (with SHA-256 verification and automatic
+ * full-APK fallback) or the full APK over HTTPS (using bundled modern root CAs on Android 6.0),
  * acquires a daemon-enforced motor maintenance lock, and performs a verified root install.
  */
 object AppUpdateManager {
     private const val TAG = "AppUpdateManager"
     private const val DEFAULT_LATEST_RELEASE_URL =
         "https://api.github.com/repos/brombomb/swonal-ui/releases/latest"
+    private const val CHECKSUM_MANIFEST_ASSET = "swonal-kiosk-checksums.json"
+    private const val MAX_CHECKSUM_MANIFEST_BYTES = 64 * 1024L
+    private const val MAX_REDIRECTS = 5
 
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -72,7 +144,10 @@ object AppUpdateManager {
     val pendingFallbackInstall = AtomicBoolean(false)
 
     @Volatile
-    private var cachedClient: OkHttpClient? = null
+    private var cachedExternalClient: OkHttpClient? = null
+
+    @Volatile
+    private var cachedDaemonClient: OkHttpClient? = null
 
     /**
      * Wire the app's bundled modern CA trust configuration into this isolated, cookie-less
@@ -80,20 +155,108 @@ object AppUpdateManager {
      */
     fun configureTls(config: SwonalTlsConfig) {
         tlsConfigRef = config
-        cachedClient = null
+        cachedExternalClient = null
     }
 
-    private fun getHttpClient(): OkHttpClient {
-        cachedClient?.let { return it }
+    /**
+     * Hardened external HTTP client for GitHub API, checksum manifests, and release asset downloads:
+     * resolves hosts via [UrlSecurity.createSafeDns] (blocking loopback/link-local/unspecified IPs)
+     * and disables automatic redirects so every redirect hop is allowlist-checked before connecting.
+     */
+    private fun getExternalHttpClient(): OkHttpClient {
+        cachedExternalClient?.let { return it }
         val builder = OkHttpClient.Builder()
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
+            .dns(UrlSecurity.createSafeDns(allowLoopback = false))
+            .followRedirects(false)
+            .followSslRedirects(false)
         tlsConfigRef?.let { tls ->
             builder.sslSocketFactory(tls.sslSocketFactory, tls.trustManager)
         }
-        return builder.build().also { cachedClient = it }
+        return builder.build().also { cachedExternalClient = it }
+    }
+
+    /** Loopback-only HTTP client for local `tonal-daemon` maintenance lock calls. */
+    private fun getDaemonHttpClient(): OkHttpClient {
+        cachedDaemonClient?.let { return it }
+        return OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .dns(UrlSecurity.createSafeDns(allowLoopback = true))
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+            .also { cachedDaemonClient = it }
+    }
+
+    /**
+     * Execute a GET request while manually following up to [MAX_REDIRECTS] redirects,
+     * validating both the initial URL and every `Location` target via [isUrlAllowed]
+     * BEFORE connecting to the next hop. Cancels the active HTTP call if [job] is canceled.
+     */
+    @Throws(IOException::class)
+    internal fun executeWithValidatedRedirects(
+        initialUrl: String,
+        userAgent: String,
+        acceptHeader: String? = null,
+        client: OkHttpClient = getExternalHttpClient(),
+        job: Job? = null,
+        isUrlAllowed: (String) -> Boolean
+    ): Response {
+        var currentUrl = initialUrl.trim()
+        if (!isUrlAllowed(currentUrl)) {
+            throw IOException("Blocked untrusted URL")
+        }
+
+        for (hop in 0..MAX_REDIRECTS) {
+            job?.ensureActive()
+            val reqBuilder = Request.Builder()
+                .url(currentUrl)
+                .header("User-Agent", userAgent)
+                .get()
+            if (!acceptHeader.isNullOrBlank()) {
+                reqBuilder.header("Accept", acceptHeader)
+            }
+            val call = client.newCall(reqBuilder.build())
+            val cancelHandle = job?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
+            }
+            val resp = try {
+                call.execute()
+            } catch (e: IOException) {
+                job?.ensureActive()
+                throw e
+            } finally {
+                cancelHandle?.dispose()
+            }
+            val code = resp.code
+            val isRedirect = code == 301 || code == 302 || code == 303 || code == 307 || code == 308
+            if (!isRedirect) {
+                return resp
+            }
+
+            val location = resp.header("Location")?.trim()
+            val resolved = if (!location.isNullOrBlank()) {
+                resp.request.url.resolve(location)?.toString()
+            } else {
+                null
+            }
+            resp.close()
+
+            if (resolved.isNullOrBlank()) {
+                throw IOException("Redirect response (HTTP $code) missing valid Location header")
+            }
+            if (!isUrlAllowed(resolved)) {
+                throw IOException("Blocked redirect to untrusted host")
+            }
+            if (hop == MAX_REDIRECTS) {
+                throw IOException("Too many redirects (>$MAX_REDIRECTS)")
+            }
+            currentUrl = resolved
+        }
+
+        throw IOException("Too many redirects (>$MAX_REDIRECTS)")
     }
 
     @Volatile
@@ -119,7 +282,7 @@ object AppUpdateManager {
             .post(body)
             .build()
         runCatching {
-            getHttpClient().newCall(req).execute().use { it.isSuccessful }
+            getDaemonHttpClient().newCall(req).execute().use { it.isSuccessful }
         }.getOrDefault(false)
     }
 
@@ -128,60 +291,264 @@ object AppUpdateManager {
         releaseApiUrl: String = DEFAULT_LATEST_RELEASE_URL
     ): UpdateCheckResult = withContext(Dispatchers.IO) {
         try {
-            val req = Request.Builder()
-                .url(releaseApiUrl)
-                .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "SwonalKiosk/$currentVersion")
-                .get()
-                .build()
-
-            getHttpClient().newCall(req).execute().use { resp ->
+            executeWithValidatedRedirects(
+                initialUrl = releaseApiUrl,
+                userAgent = "SwonalKiosk/$currentVersion",
+                acceptHeader = "application/vnd.github+json",
+                job = coroutineContext[Job],
+                isUrlAllowed = ::isAllowedReleaseApiUrl
+            ).use { resp ->
                 if (!resp.isSuccessful) {
                     return@withContext UpdateCheckResult.Error("Update server returned HTTP ${resp.code}")
                 }
                 val raw = resp.body?.string().orEmpty()
-                val obj = json.parseToJsonElement(raw).jsonObject
-                val tag = obj["tag_name"]?.jsonPrimitive?.content?.trim().orEmpty()
-                if (tag.isBlank()) {
-                    return@withContext UpdateCheckResult.Error("Release response missing tag_name")
+                val parsed = parseReleaseUpdate(raw, currentVersion)
+                when (parsed) {
+                    is UpdateCheckResult.UpdateAvailable -> latestAvailableUpdate = parsed.info
+                    is UpdateCheckResult.UpToDate -> latestAvailableUpdate = null
+                    is UpdateCheckResult.Error -> Unit
                 }
-                val cleanVersion = tag.removePrefix("v").removePrefix("V")
-                if (!isNewerVersion(cleanVersion, currentVersion)) {
-                    latestAvailableUpdate = null
-                    return@withContext UpdateCheckResult.UpToDate(currentVersion)
-                }
-
-                val assets = obj["assets"]?.jsonArray.orEmpty()
-                val apkAsset = assets.mapNotNull { it.jsonObject }.firstOrNull { asset ->
-                    val name = asset["name"]?.jsonPrimitive?.content?.lowercase().orEmpty()
-                    name.endsWith(".apk")
-                } ?: return@withContext UpdateCheckResult.Error("Release $tag has no APK asset yet")
-
-                val downloadUrl = apkAsset["browser_download_url"]?.jsonPrimitive?.content.orEmpty()
-                if (!isAllowedDownloadUrl(downloadUrl)) {
-                    return@withContext UpdateCheckResult.Error("Blocked untrusted APK download host")
-                }
-
-                val sizeBytes = apkAsset["size"]?.jsonPrimitive?.longOrNull ?: 0L
-                val title = obj["name"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: "Swonal $tag"
-                val body = obj["body"]?.jsonPrimitive?.content.orEmpty()
-                val publishedAt = obj["published_at"]?.jsonPrimitive?.content.orEmpty()
-
-                val info = AppUpdateInfo(
-                    versionName = cleanVersion,
-                    tagName = tag,
-                    title = title,
-                    changelogBullets = formatChangelogBullets(body),
-                    apkDownloadUrl = downloadUrl,
-                    apkSizeBytes = sizeBytes,
-                    publishedAt = publishedAt
-                )
-                latestAvailableUpdate = info
-                UpdateCheckResult.UpdateAvailable(info)
+                parsed
             }
         } catch (e: Exception) {
             Log.w(TAG, "Update check failed: ${e.message}")
             UpdateCheckResult.Error(e.message ?: "Unable to check for updates")
+        }
+    }
+
+    private fun JsonElement?.stringOrNull(): String? =
+        (this as? JsonPrimitive)?.contentOrNull
+
+    private fun JsonElement?.longOrNullSafe(): Long? =
+        (this as? JsonPrimitive)?.longOrNull
+
+    /**
+     * Parse a GitHub Release JSON payload and select the full APK plus an optional matching
+     * `BSDIFF40` delta asset (`swonal-kiosk-delta-from-v<currentVersion>.bsdiff`) and checksum manifest.
+     */
+    internal fun parseReleaseUpdate(rawJson: String, currentVersion: String): UpdateCheckResult {
+        val obj = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
+            ?: return UpdateCheckResult.Error("Invalid release response payload")
+        val tag = obj["tag_name"].stringOrNull()?.trim().orEmpty()
+        if (tag.isBlank()) {
+            return UpdateCheckResult.Error("Release response missing tag_name")
+        }
+        val cleanVersion = normalizeVersion(tag)
+        if (!isNewerVersion(cleanVersion, currentVersion)) {
+            return UpdateCheckResult.UpToDate(currentVersion)
+        }
+
+        val assets = (obj["assets"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+        val apkAsset = assets.firstOrNull { asset ->
+            val name = asset["name"].stringOrNull()?.lowercase(Locale.US).orEmpty()
+            name.startsWith("swonal-kiosk-") && name.endsWith(".apk")
+        } ?: assets.firstOrNull { asset ->
+            val name = asset["name"].stringOrNull()?.lowercase(Locale.US).orEmpty()
+            name.endsWith(".apk") && !name.contains("wear") && !name.contains("mobile")
+        } ?: return UpdateCheckResult.Error("Release $tag has no APK asset yet")
+
+        val downloadUrl = apkAsset["browser_download_url"].stringOrNull().orEmpty()
+        if (!isAllowedDownloadUrl(downloadUrl)) {
+            return UpdateCheckResult.Error("Blocked untrusted APK download host")
+        }
+
+        val sizeBytes = apkAsset["size"].longOrNullSafe() ?: 0L
+        val title = obj["name"].stringOrNull()?.takeIf { it.isNotBlank() } ?: "Swonal $tag"
+        val body = obj["body"].stringOrNull().orEmpty()
+        val publishedAt = obj["published_at"].stringOrNull().orEmpty()
+
+        // Look for an incremental BSDIFF40 delta patch built from the currently installed version
+        val normalizedCurrent = normalizeVersion(currentVersion)
+        val expectedDeltaNames = setOf(
+            "swonal-kiosk-delta-from-v$normalizedCurrent.bsdiff".lowercase(Locale.US),
+            "swonal-kiosk-delta-from-$normalizedCurrent.bsdiff".lowercase(Locale.US)
+        )
+        val deltaAsset = assets.firstOrNull { asset ->
+            val name = asset["name"].stringOrNull()?.lowercase(Locale.US).orEmpty()
+            name in expectedDeltaNames
+        }
+        val candidateDeltaUrl = deltaAsset?.get("browser_download_url").stringOrNull().orEmpty()
+        val candidateDeltaSize = deltaAsset?.get("size").longOrNullSafe() ?: 0L
+        val candidateDeltaName = deltaAsset?.get("name").stringOrNull()
+        val useDelta = candidateDeltaUrl.isNotBlank() &&
+            isAllowedDownloadUrl(candidateDeltaUrl) &&
+            candidateDeltaSize > 0L &&
+            (sizeBytes <= 0L || candidateDeltaSize < sizeBytes)
+
+        // Look for optional SHA-256 checksum manifest
+        val manifestAsset = assets.firstOrNull { asset ->
+            val name = asset["name"].stringOrNull()?.lowercase(Locale.US).orEmpty()
+            name == CHECKSUM_MANIFEST_ASSET
+        }
+        val manifestUrl = manifestAsset?.get("browser_download_url").stringOrNull()
+            ?.takeIf { isAllowedDownloadUrl(it) }
+
+        // Look for optional tonal-daemon bundle so OTA updates keep the motor daemon in sync
+        val daemonAsset = assets.firstOrNull { asset ->
+            val name = asset["name"].stringOrNull()?.lowercase(Locale.US).orEmpty()
+            name == "swonal-tonal-daemon.tar.gz" ||
+                (name.startsWith("swonal-tonal-daemon-") && name.endsWith(".tar.gz"))
+        }
+        val daemonUrl = daemonAsset?.get("browser_download_url").stringOrNull()
+            ?.takeIf { isAllowedDownloadUrl(it) }
+        val daemonSize = daemonAsset?.get("size").longOrNullSafe() ?: 0L
+
+        val info = AppUpdateInfo(
+            versionName = cleanVersion,
+            tagName = tag,
+            title = title,
+            changelogBullets = formatChangelogBullets(body),
+            apkDownloadUrl = downloadUrl,
+            apkSizeBytes = sizeBytes,
+            publishedAt = publishedAt,
+            deltaDownloadUrl = if (useDelta) candidateDeltaUrl else null,
+            deltaSizeBytes = if (useDelta) candidateDeltaSize else 0L,
+            deltaFromVersion = if (useDelta) normalizedCurrent else null,
+            deltaAssetName = if (useDelta) candidateDeltaName else null,
+            checksumManifestUrl = manifestUrl,
+            daemonDownloadUrl = daemonUrl,
+            daemonSizeBytes = if (daemonUrl != null) daemonSize else 0L
+        )
+        return UpdateCheckResult.UpdateAvailable(info)
+    }
+
+    internal fun parseChecksumManifest(rawJson: String): UpdateChecksums? {
+        return runCatching {
+            val obj = json.parseToJsonElement(rawJson) as? JsonObject ?: return null
+            val deltas = (obj["deltas"] as? JsonArray).orEmpty().mapNotNull { elem ->
+                val d = elem as? JsonObject ?: return@mapNotNull null
+                val fromSha = d["fromSha256"].stringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: return@mapNotNull null
+                val assetName = d["assetName"].stringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: return@mapNotNull null
+                val sha = d["sha256"].stringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: return@mapNotNull null
+                DeltaChecksumEntry(
+                    fromVersion = d["fromVersion"].stringOrNull()?.trim()?.takeIf { it.isNotEmpty() },
+                    fromTag = d["fromTag"].stringOrNull()?.trim()?.takeIf { it.isNotEmpty() },
+                    fromSha256 = fromSha,
+                    assetName = assetName,
+                    sha256 = sha,
+                    sizeBytes = d["sizeBytes"].longOrNullSafe() ?: 0L
+                )
+            }
+            UpdateChecksums(
+                fullSha256 = obj["fullSha256"].stringOrNull()?.trim()?.takeIf { it.isNotEmpty() },
+                fullSizeBytes = obj["fullSizeBytes"].longOrNullSafe() ?: 0L,
+                patchFromVersion = obj["patchFromVersion"].stringOrNull()?.trim()?.takeIf { it.isNotEmpty() },
+                patchFromSha256 = obj["patchFromSha256"].stringOrNull()?.trim()?.takeIf { it.isNotEmpty() },
+                patchAssetName = obj["patchAssetName"].stringOrNull()?.trim()?.takeIf { it.isNotEmpty() },
+                patchSha256 = obj["patchSha256"].stringOrNull()?.trim()?.takeIf { it.isNotEmpty() },
+                patchSizeBytes = obj["patchSizeBytes"].longOrNullSafe() ?: 0L,
+                deltas = deltas,
+                daemonSha256 = obj["daemonSha256"].stringOrNull()?.trim()?.takeIf { it.isNotEmpty() },
+                daemonSizeBytes = obj["daemonSizeBytes"].longOrNullSafe() ?: 0L
+            )
+        }.getOrNull()
+    }
+
+    internal fun readBoundedUtf8(input: java.io.InputStream, maxBytes: Long): String? {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(4 * 1024)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
+    private suspend fun fetchChecksumManifest(manifestUrl: String): UpdateChecksums? {
+        if (!isAllowedDownloadUrl(manifestUrl)) return null
+        val activeJob = coroutineContext[Job]
+        return runCatching {
+            executeWithValidatedRedirects(
+                initialUrl = manifestUrl,
+                userAgent = "SwonalKiosk/${BuildConfig.VERSION_NAME}",
+                job = activeJob,
+                isUrlAllowed = ::isAllowedDownloadUrl
+            ).use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body ?: return@use null
+                val contentLength = body.contentLength()
+                if (contentLength > MAX_CHECKSUM_MANIFEST_BYTES) {
+                    Log.w(TAG, "Ignoring oversized checksum manifest ($contentLength bytes)")
+                    return@use null
+                }
+                val raw = body.byteStream().use { stream ->
+                    readBoundedUtf8(stream, MAX_CHECKSUM_MANIFEST_BYTES)
+                }
+                if (raw.isNullOrBlank()) {
+                    Log.w(TAG, "Ignoring empty or oversized checksum manifest")
+                    return@use null
+                }
+                parseChecksumManifest(raw)
+            }
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+            Log.w(TAG, "Optional checksum manifest fetch failed: ${err.message}")
+        }.getOrNull()
+    }
+
+    private suspend fun downloadToFile(
+        url: String,
+        expectedSizeBytes: Long,
+        destFile: File,
+        onDownloadProgress: (downloaded: Long, total: Long, pct: Int) -> Unit
+    ) {
+        if (!isAllowedDownloadUrl(url)) {
+            throw IOException("Untrusted download URL")
+        }
+        val activeJob = coroutineContext[Job]
+        coroutineContext.ensureActive()
+
+        executeWithValidatedRedirects(
+            initialUrl = url,
+            userAgent = "SwonalKiosk/${BuildConfig.VERSION_NAME}",
+            job = activeJob,
+            isUrlAllowed = ::isAllowedDownloadUrl
+        ).use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("Download failed (HTTP ${resp.code})")
+            }
+            val body = resp.body ?: throw IOException("Empty download body")
+            val totalBytes = body.contentLength().takeIf { it > 0L } ?: expectedSizeBytes
+
+            var downloaded = 0L
+            var lastReportedPct = -1
+            val cancelHandle = activeJob?.invokeOnCompletion { cause ->
+                if (cause != null) runCatching { resp.close() }
+            }
+            try {
+                body.byteStream().use { input ->
+                    FileOutputStream(destFile).use { output ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            output.write(buf, 0, n)
+                            downloaded += n
+                            if (totalBytes > 0L) {
+                                val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                                if (pct != lastReportedPct) {
+                                    lastReportedPct = pct
+                                    onDownloadProgress(downloaded, totalBytes, pct)
+                                }
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+            } catch (e: IOException) {
+                coroutineContext.ensureActive()
+                throw e
+            } finally {
+                cancelHandle?.dispose()
+            }
         }
     }
 
@@ -208,62 +575,156 @@ object AppUpdateManager {
             return@withContext UpdateInstallResult.Failed("Tonal is restarting or shutting down")
         }
 
+        val patchFile = File(context.cacheDir, "swonal-update.bsdiff.tmp")
         val tmpFile = File(context.cacheDir, "swonal-update.apk.tmp")
         val finalFile = File(context.cacheDir, "swonal-update.apk")
+        val daemonTarFile = File(context.cacheDir, "swonal-daemon.tar.gz.tmp")
+        val daemonStageDir = File(context.cacheDir, "swonal-daemon-stage")
+        runCatching { patchFile.delete() }
         runCatching { tmpFile.delete() }
         runCatching { finalFile.delete() }
+        runCatching { daemonTarFile.delete() }
+        runCatching { daemonStageDir.deleteRecursively() }
 
         var maintenanceLockAttempted = false
         var keepLockForRelaunch = false
         try {
             onProgress(0, "Connecting to GitHub Releases...")
-            val req = Request.Builder()
-                .url(update.apkDownloadUrl)
-                .header("User-Agent", "SwonalKiosk/${BuildConfig.VERSION_NAME}")
-                .get()
-                .build()
+            val checksums = update.checksumManifestUrl?.let { fetchChecksumManifest(it) }
+            val matchedDelta = checksums?.findDeltaForAsset(update.deltaAssetName)
+            val deltaInputsVerifiable = matchedDelta != null &&
+                !checksums.fullSha256.isNullOrBlank()
 
-            getHttpClient().newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    return@withContext UpdateInstallResult.Failed("Download failed (HTTP ${resp.code})")
-                }
-                val finalUrl = resp.request.url.toString()
-                if (!isAllowedDownloadUrl(finalUrl)) {
-                    return@withContext UpdateInstallResult.Failed("Blocked redirect to untrusted host")
-                }
-                val body = resp.body ?: return@withContext UpdateInstallResult.Failed("Empty download body")
-                val totalBytes = body.contentLength().takeIf { it > 0 } ?: update.apkSizeBytes
+            var deltaSucceeded = false
+            val deltaUrl = update.deltaDownloadUrl
+            if (update.hasDeltaForCurrentVersion &&
+                deltaUrl != null &&
+                isAllowedDownloadUrl(deltaUrl) &&
+                deltaInputsVerifiable
+            ) {
+                val baseApk = context.applicationInfo.sourceDir
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let(::File)
 
-                var downloaded = 0L
-                var lastReportedPct = -1
-                body.byteStream().use { input ->
-                    FileOutputStream(tmpFile).use { output ->
-                        val buf = ByteArray(16 * 1024)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            output.write(buf, 0, n)
-                            downloaded += n
-                            if (totalBytes > 0) {
-                                val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                                if (pct != lastReportedPct) {
-                                    lastReportedPct = pct
-                                    val mbDone = downloaded / (1024.0 * 1024.0)
-                                    val mbTotal = totalBytes / (1024.0 * 1024.0)
-                                    onProgress(pct, String.format("Downloading %.1f / %.1f MB...", mbDone, mbTotal))
-                                }
+                if (baseApk != null && baseApk.isFile && baseApk.canRead()) {
+                    try {
+                        val expectedBaseSha = matchedDelta?.fromSha256
+                        if (!expectedBaseSha.isNullOrBlank()) {
+                            onProgress(0, "Verifying installed APK for delta patch...")
+                            val actualBaseSha = ApkDeltaPatcher.computeSha256(baseApk)
+                            if (!actualBaseSha.equals(expectedBaseSha, ignoreCase = true)) {
+                                throw IOException("Installed APK checksum does not match delta base")
                             }
                         }
-                        output.flush()
+
+                        val deltaMbTotal = update.deltaSizeBytes / (1024.0 * 1024.0)
+                        onProgress(0, String.format(Locale.US, "Downloading delta patch (%.1f MB)...", deltaMbTotal))
+                        downloadToFile(
+                            url = deltaUrl,
+                            expectedSizeBytes = update.deltaSizeBytes,
+                            destFile = patchFile
+                        ) { downloaded, total, pct ->
+                            val mbDone = downloaded / (1024.0 * 1024.0)
+                            val mbTotal = total / (1024.0 * 1024.0)
+                            val scaledPct = (pct * 60) / 100
+                            onProgress(
+                                scaledPct,
+                                String.format(Locale.US, "Downloading delta patch (%.1f / %.1f MB)...", mbDone, mbTotal)
+                            )
+                        }
+
+                        val expectedPatchSha = matchedDelta?.sha256
+                        if (!expectedPatchSha.isNullOrBlank()) {
+                            val actualPatchSha = ApkDeltaPatcher.computeSha256(patchFile)
+                            if (!actualPatchSha.equals(expectedPatchSha, ignoreCase = true)) {
+                                throw IOException("Delta patch SHA-256 mismatch")
+                            }
+                        }
+
+                        if (isWeightEngaged()) {
+                            return@withContext UpdateInstallResult.Failed("Weight engaged — cancelled install for safety")
+                        }
+
+                        onProgress(60, "Applying delta patch (0%)...")
+                        val reconstructedSha = ApkDeltaPatcher.applyPatch(
+                            baseFile = baseApk,
+                            patchFile = patchFile,
+                            outputFile = tmpFile
+                        ) { patchPct ->
+                            val scaledPct = 60 + ((patchPct * 39) / 100)
+                            onProgress(scaledPct, "Applying delta patch ($patchPct%)...")
+                        }
+
+                        if (!isValidApkFile(tmpFile)) {
+                            throw IOException("Patched APK failed ZIP header check")
+                        }
+                        val expectedFullSha = checksums?.fullSha256
+                        if (!expectedFullSha.isNullOrBlank() &&
+                            !reconstructedSha.equals(expectedFullSha, ignoreCase = true)
+                        ) {
+                            throw IOException("Reconstructed APK SHA-256 mismatch")
+                        }
+
+                        deltaSucceeded = true
+                        Log.i(TAG, "Successfully applied delta patch (${update.deltaSizeBytes} bytes) -> ${tmpFile.length()} byte APK")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        coroutineContext.ensureActive()
+                        Log.w(TAG, "Delta update failed (${e.message}); falling back to full APK download")
+                        runCatching { patchFile.delete() }
+                        runCatching { tmpFile.delete() }
+                        onProgress(0, "Delta patch unavailable — downloading full APK...")
+                    } catch (e: LinkageError) {
+                        coroutineContext.ensureActive()
+                        Log.w(TAG, "Delta update linkage error (${e.message}); falling back to full APK download")
+                        runCatching { patchFile.delete() }
+                        runCatching { tmpFile.delete() }
+                        onProgress(0, "Delta patch unavailable — downloading full APK...")
+                    } finally {
+                        runCatching { patchFile.delete() }
+                    }
+                } else {
+                    Log.w(TAG, "Base APK sourceDir unreadable; falling back to full APK download")
+                }
+            }
+
+            coroutineContext.ensureActive()
+            if (isWeightEngaged()) {
+                return@withContext UpdateInstallResult.Failed("Weight engaged — cancelled install for safety")
+            }
+
+            if (!deltaSucceeded) {
+                downloadToFile(
+                    url = update.apkDownloadUrl,
+                    expectedSizeBytes = update.apkSizeBytes,
+                    destFile = tmpFile
+                ) { downloaded, total, pct ->
+                    val mbDone = downloaded / (1024.0 * 1024.0)
+                    val mbTotal = total / (1024.0 * 1024.0)
+                    onProgress(
+                        pct,
+                        String.format(Locale.US, "Downloading full APK (%.1f / %.1f MB)...", mbDone, mbTotal)
+                    )
+                }
+
+                // Verify APK ZIP magic header (PK\x03\x04)
+                if (!isValidApkFile(tmpFile)) {
+                    runCatching { tmpFile.delete() }
+                    return@withContext UpdateInstallResult.Failed("Downloaded file is not a valid APK")
+                }
+
+                val expectedFullSha = checksums?.fullSha256
+                if (!expectedFullSha.isNullOrBlank()) {
+                    onProgress(100, "Verifying APK checksum...")
+                    val actualFullSha = ApkDeltaPatcher.computeSha256(tmpFile)
+                    if (!actualFullSha.equals(expectedFullSha, ignoreCase = true)) {
+                        runCatching { tmpFile.delete() }
+                        return@withContext UpdateInstallResult.Failed("Downloaded APK failed SHA-256 verification")
                     }
                 }
             }
 
-            // Verify APK ZIP magic header (PK\x03\x04)
-            if (!isValidApkFile(tmpFile)) {
-                runCatching { tmpFile.delete() }
-                return@withContext UpdateInstallResult.Failed("Downloaded file is not a valid APK")
-            }
             if (!tmpFile.renameTo(finalFile)) {
                 tmpFile.copyTo(finalFile, overwrite = true)
                 runCatching { tmpFile.delete() }
@@ -294,12 +755,66 @@ object AppUpdateManager {
             // Step 1: Synchronously stage APK and verify exit status
             val stageRes = RootShell.run("cp \"$srcPath\" \"$stagedPath\" && chmod 644 \"$stagedPath\"")
             if (stageRes.isSuccess) {
+                // Step 1b: If the release includes a tonal-daemon bundle, update /data/swonal/packages/tonal-daemon
+                // while the motor maintenance lock is still held; restart it right after pm install succeeds.
+                var shouldRestartDaemon = false
+                val daemonUrl = update.daemonDownloadUrl
+                if (!daemonUrl.isNullOrBlank() && isAllowedDownloadUrl(daemonUrl)) {
+                    onProgress(100, "Updating tonal-daemon motor service...")
+                    try {
+                        downloadToFile(
+                            url = daemonUrl,
+                            destFile = daemonTarFile,
+                            expectedSizeBytes = update.daemonSizeBytes,
+                            onDownloadProgress = { _, _, _ -> }
+                        )
+                        val expectedDaemonSha = checksums?.daemonSha256
+                        if (!expectedDaemonSha.isNullOrBlank()) {
+                            val actualDaemonSha = ApkDeltaPatcher.computeSha256(daemonTarFile)
+                            if (!actualDaemonSha.equals(expectedDaemonSha, ignoreCase = true)) {
+                                runCatching { daemonTarFile.delete() }
+                                runCatching { RootShell.run("rm -f \"$stagedPath\"") }
+                                return@withContext UpdateInstallResult.Failed(
+                                    "Downloaded tonal-daemon bundle failed SHA-256 verification"
+                                )
+                            }
+                        }
+                        when (val deployRes = DaemonBundleInstaller.deployBundle(daemonTarFile, daemonStageDir)) {
+                            is DaemonBundleInstaller.DeployResult.StagedNeedsRestart -> {
+                                shouldRestartDaemon = true
+                            }
+                            is DaemonBundleInstaller.DeployResult.SkippedNotInstalled -> Unit
+                            is DaemonBundleInstaller.DeployResult.Failed -> {
+                                runCatching { RootShell.run("rm -f \"$stagedPath\"") }
+                                return@withContext UpdateInstallResult.Failed(
+                                    "Could not update tonal-daemon: ${deployRes.message}. Please retry."
+                                )
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        runCatching { RootShell.run("rm -f \"$stagedPath\"") }
+                        return@withContext UpdateInstallResult.Failed(
+                            "Could not download tonal-daemon bundle: ${e.message ?: "network error"}. Please retry."
+                        )
+                    } finally {
+                        runCatching { daemonTarFile.delete() }
+                        runCatching { daemonStageDir.deleteRecursively() }
+                    }
+                }
+
                 onProgress(100, "Installing Swonal v${update.versionName}...")
                 // Step 2: Run pm install synchronously so failures (e.g. signature mismatch) are surfaced;
-                // only background the post-install relaunch after pm install succeeds.
+                // only background the daemon restart + post-install relaunch after pm install succeeds.
+                val restartPrefix = if (shouldRestartDaemon) {
+                    "${DaemonBundleInstaller.POST_INSTALL_RESTART_SNIPPET}; "
+                } else {
+                    ""
+                }
                 val installCmd =
                     "pm install -r \"$stagedPath\" && rm -f \"$stagedPath\" && " +
-                        "(sleep 1 && am start -n com.swonal.kiosk/.ui.MainActivity >/dev/null 2>&1 &)"
+                        "(${restartPrefix}sleep 1 && am start -n com.swonal.kiosk/.ui.MainActivity >/dev/null 2>&1 &)"
                 val installRes = RootShell.run(installCmd)
                 if (installRes.isSuccess) {
                     // Keep maintenance lock until the newly launched MainActivity clears it in onCreate
@@ -308,6 +823,9 @@ object AppUpdateManager {
                 }
                 val errDetail = installRes.stderr.ifBlank { installRes.stdout }.ifBlank { "pm install exited ${installRes.exitCode}" }
                 Log.e(TAG, "Root pm install failed: $errDetail")
+                if (shouldRestartDaemon) {
+                    DaemonBundleInstaller.rollbackBackup()
+                }
                 runCatching { RootShell.run("rm -f \"$stagedPath\"") }
                 return@withContext UpdateInstallResult.Failed("Install failed: $errDetail")
             }
@@ -351,11 +869,19 @@ object AppUpdateManager {
                 throw e
             }
             UpdateInstallResult.FallbackInstallerLaunched(finalFile)
+        } catch (e: CancellationException) {
+            runCatching { patchFile.delete() }
+            runCatching { tmpFile.delete() }
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Update download/install failed", e)
+            runCatching { patchFile.delete() }
             runCatching { tmpFile.delete() }
             UpdateInstallResult.Failed(e.message ?: "Update failed")
         } finally {
+            runCatching { patchFile.delete() }
+            runCatching { daemonTarFile.delete() }
+            runCatching { daemonStageDir.deleteRecursively() }
             if (!keepLockForRelaunch) {
                 if (maintenanceLockAttempted) {
                     withContext(NonCancellable) {
@@ -365,6 +891,10 @@ object AppUpdateManager {
                 isUpdateInProgress.set(false)
             }
         }
+    }
+
+    private fun normalizeVersion(raw: String): String {
+        return raw.trim().removePrefix("v").removePrefix("V")
     }
 
     private fun isValidApkFile(file: File): Boolean {
@@ -380,16 +910,30 @@ object AppUpdateManager {
     }
 
     /**
-     * Strict allowlist for APK downloads: HTTPS only on github.com or *.githubusercontent.com.
+     * Strict allowlist for APK downloads: sanitized external HTTPS URL on github.com or *.githubusercontent.com.
      */
     fun isAllowedDownloadUrl(url: String): Boolean {
-        val parsed = runCatching { URI(url.trim()) }.getOrNull() ?: return false
+        val sanitized = runCatching { UrlSecurity.sanitizeExternalUrl(url, allowLoopback = false) }
+            .getOrNull() ?: return false
+        val parsed = runCatching { URI(sanitized) }.getOrNull() ?: return false
         if (!parsed.scheme.equals("https", ignoreCase = true)) return false
-        val host = parsed.host?.lowercase().orEmpty()
+        val host = parsed.host?.lowercase(Locale.US).orEmpty()
         return host == "github.com" ||
             host == "objects.githubusercontent.com" ||
             host == "release-assets.githubusercontent.com" ||
             host.endsWith(".githubusercontent.com")
+    }
+
+    /**
+     * Strict allowlist for GitHub Releases API metadata requests.
+     */
+    fun isAllowedReleaseApiUrl(url: String): Boolean {
+        val sanitized = runCatching { UrlSecurity.sanitizeExternalUrl(url, allowLoopback = false) }
+            .getOrNull() ?: return false
+        val parsed = runCatching { URI(sanitized) }.getOrNull() ?: return false
+        if (!parsed.scheme.equals("https", ignoreCase = true)) return false
+        val host = parsed.host?.lowercase(Locale.US).orEmpty()
+        return host == "api.github.com" || isAllowedDownloadUrl(sanitized)
     }
 
     /**
@@ -405,7 +949,7 @@ object AppUpdateManager {
     }
 
     private fun parseSemVer(raw: String): IntArray? {
-        val cleaned = raw.trim().removePrefix("v").removePrefix("V").substringBefore('-')
+        val cleaned = normalizeVersion(raw).substringBefore('-')
         val parts = cleaned.split('.')
         if (parts.isEmpty()) return null
         val nums = IntArray(3)

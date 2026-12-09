@@ -24,6 +24,10 @@ object BugReportSanitizer {
     private val EMAIL_REGEX = Regex("""\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b""")
     private val MAC_REGEX = Regex("""\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b""")
     private val IPV4_REGEX = Regex("""\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b""")
+    private val SPOTIFY_ACCOUNT_REGEX = Regex(
+        """(Librespot AP session authenticated as Spotify user:\s*)[^\r\n]+""",
+        RegexOption.IGNORE_CASE
+    )
 
     fun isValidDiscordWebhookUrl(url: String?): Boolean {
         val trimmed = url?.trim().orEmpty()
@@ -46,6 +50,7 @@ object BugReportSanitizer {
         // 2. Strip auth headers, Bearer tokens, and secret key-value fields
         out = AUTH_HEADER_REGEX.replace(out) { m -> "${m.groupValues[1]}: [REDACTED]" }
         out = BEARER_REGEX.replace(out, "Bearer [REDACTED]")
+        out = SPOTIFY_ACCOUNT_REGEX.replace(out, "$1[REDACTED_ACCOUNT]")
         out = KEY_VALUE_SECRET_REGEX.replace(out) { m ->
             "${m.groupValues[1]}[REDACTED]${m.groupValues[3]}"
         }

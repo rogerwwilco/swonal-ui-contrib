@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowLeft, Calendar, Dumbbell, Smartphone, TrendingUp, Trophy } from 'lucide-react';
+import { ArrowLeft, Calendar, Dumbbell, Settings, Smartphone, TrendingUp, Trophy } from 'lucide-react';
 import { useSwonalState } from '../hooks/useSwonalState';
 import { ProgressionAnalytics } from './ProgressionAnalytics';
 import { formatDisplayWeight, getContrastTextColor } from '../utils/units';
@@ -9,7 +9,7 @@ interface HistoryViewProps {
 }
 
 export const HistoryView: React.FC<HistoryViewProps> = ({ swonal }) => {
-  const { users, activeUser, activeUnit, personalRecords, sessions, switchUser } = swonal;
+  const { users, activeUser, activeUnit, personalRecords, sessions, switchUser, isSyncHub } = swonal;
 
   return (
     <div
@@ -22,20 +22,41 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ swonal }) => {
       >
         <div className="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <a
-              href="/"
-              className="elevated-pill px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 hover:opacity-90"
-            >
-              <ArrowLeft size={15} />
-              <span>Kiosk</span>
-            </a>
-            <a
-              href="/companion"
-              className="elevated-pill px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 hover:opacity-90"
-            >
-              <Smartphone size={15} />
-              <span>Companion</span>
-            </a>
+            {!isSyncHub ? (
+              <>
+                <a
+                  href="/"
+                  className="elevated-pill px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 hover:opacity-90"
+                >
+                  <ArrowLeft size={15} />
+                  <span>Kiosk</span>
+                </a>
+                <a
+                  href="/companion"
+                  className="elevated-pill px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 hover:opacity-90"
+                >
+                  <Smartphone size={15} />
+                  <span>Companion</span>
+                </a>
+              </>
+            ) : (
+              <>
+                <a
+                  href="/"
+                  className="elevated-pill px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 hover:opacity-90"
+                >
+                  <ArrowLeft size={15} />
+                  <span>Hub</span>
+                </a>
+                <a
+                  href="/settings"
+                  className="elevated-pill px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 hover:opacity-90"
+                >
+                  <Settings size={15} />
+                  <span>Settings</span>
+                </a>
+              </>
+            )}
             <h1 className="text-lg font-black ml-1 flex items-center gap-2">
               <TrendingUp size={18} style={{ color: 'var(--accent-primary)' }} />
               <span>{activeUser ? `${activeUser.name}'s History & PRs` : 'History & PRs'}</span>

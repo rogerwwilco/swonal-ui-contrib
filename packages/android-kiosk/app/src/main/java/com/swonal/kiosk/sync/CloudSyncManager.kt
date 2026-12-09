@@ -28,6 +28,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -58,7 +59,8 @@ class CloudSyncManager(
     httpClientOverride: OkHttpClient? = null,
     private val onStatusUpdate: (connected: Boolean, pendingCount: Int, lastSyncedAtMs: Long?, error: String?) -> Unit = { _, _, _, _ -> },
     private val onDataPulled: suspend () -> Unit = {},
-    private val onWorkoutQueued: suspend (QueuedWorkoutPayload) -> Unit = {}
+    private val onWorkoutQueued: suspend (QueuedWorkoutPayload) -> Unit = {},
+    private val onProtocolWarning: (String) -> Unit = { msg -> runCatching { android.util.Log.w(TAG, msg) } }
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val client: OkHttpClient = httpClientOverride ?: OkHttpClient.Builder().apply {
@@ -87,6 +89,10 @@ class CloudSyncManager(
     private var wsLoopJob: Job? = null
     @Volatile
     private var debounceJob: Job? = null
+    @Volatile
+    private var checkedHealthBaseUrl: String? = null
+    @Volatile
+    private var warnedProtocolVersion: Int? = null
 
     private fun isEnabled(): Boolean =
         prefs.syncMode == SyncMode.SERVER_SYNC && prefs.syncServerUrl.trim().isNotBlank()
@@ -137,6 +143,8 @@ class CloudSyncManager(
         wsConnected = false
         syncWs?.close(1000, "Sync disabled")
         syncWs = null
+        checkedHealthBaseUrl = null
+        warnedProtocolVersion = null
     }
 
     fun requestDebouncedSync() {
@@ -154,6 +162,10 @@ class CloudSyncManager(
         }
         val base = serverBaseUrl()
         val res = runCatching {
+            if (checkedHealthBaseUrl != base) {
+                checkRemoteHealthProtocol(base)
+            }
+
             // Legacy upgrade import: pull server state before pushing initial seed records
             if (db.getSetting(LocalWorkoutEngine.SETTING_INITIAL_SERVER_IMPORT_DONE).isNullOrBlank()) {
                 val initialPull = fetchPullBundle(base, sinceMs = 0L)
@@ -211,6 +223,7 @@ class CloudSyncManager(
             com.swonal.kiosk.db.SyncPushResponse.serializer(),
             pushRespText
         )
+        checkRemoteProtocolVersion(pushResp.syncProtocolVersion)
         db.markPushedClean(pushBundle, pushResp.exerciseIdRemap)
         return pushResp
     }
@@ -297,6 +310,28 @@ class CloudSyncManager(
         runCatching { ws.send(msg) }
     }
 
+    fun forwardHeartRate(snapshot: com.swonal.kiosk.heartrate.HeartRateLiveSnapshot?) {
+        val ws = syncWs ?: return
+        if (!wsConnected) return
+        val msg = SwonalJson.encodeToString(
+            buildJsonObject {
+                put("type", "heart_rate")
+                if (snapshot != null) {
+                    put(
+                        "heartRate",
+                        SwonalJson.encodeToJsonElement(
+                            com.swonal.kiosk.heartrate.HeartRateLiveSnapshot.serializer(),
+                            snapshot
+                        )
+                    )
+                } else {
+                    put("heartRate", kotlinx.serialization.json.JsonNull)
+                }
+            }
+        )
+        runCatching { ws.send(msg) }
+    }
+
     private suspend fun fetchPullBundle(base: String, sinceMs: Long): com.swonal.kiosk.db.SyncPullResponse {
         val req = buildAuthedRequest("$base/api/sync/pull?since=$sinceMs").get().build()
         val raw = withContext(Dispatchers.IO) {
@@ -306,7 +341,36 @@ class CloudSyncManager(
                 body
             }
         }
-        return SwonalJson.decodeFromString(com.swonal.kiosk.db.SyncPullResponse.serializer(), raw)
+        val pullResp = SwonalJson.decodeFromString(com.swonal.kiosk.db.SyncPullResponse.serializer(), raw)
+        checkRemoteProtocolVersion(pullResp.syncProtocolVersion)
+        return pullResp
+    }
+
+    internal fun checkRemoteProtocolVersion(remoteVersion: Int?) {
+        if (remoteVersion == null || remoteVersion <= SYNC_PROTOCOL_VERSION) return
+        if (warnedProtocolVersion == remoteVersion) return
+        warnedProtocolVersion = remoteVersion
+        onProtocolWarning(
+            "Remote sync server advertises syncProtocolVersion=$remoteVersion " +
+                "(local kiosk supports $SYNC_PROTOCOL_VERSION). " +
+                "Continuing sync in best-effort compatibility mode; consider updating the Swonal kiosk app."
+        )
+    }
+
+    private suspend fun checkRemoteHealthProtocol(base: String) {
+        val req = buildAuthedRequest("$base/api/health").get().build()
+        runCatching {
+            withContext(Dispatchers.IO) {
+                client.newCall(req).execute().use { resp ->
+                    checkedHealthBaseUrl = base
+                    if (!resp.isSuccessful) return@use
+                    val body = resp.body?.string().orEmpty()
+                    val obj = runCatching { SwonalJson.parseToJsonElement(body).jsonObject }.getOrNull() ?: return@use
+                    val remoteVersion = obj["syncProtocolVersion"]?.jsonPrimitive?.intOrNull
+                    checkRemoteProtocolVersion(remoteVersion)
+                }
+            }
+        }
     }
 
     private suspend fun deliverAndAckQueuedWorkout(base: String, payload: QueuedWorkoutPayload) {
@@ -391,7 +455,13 @@ class CloudSyncManager(
         })
     }
 
-    private companion object {
-        // Alias matches LocalWorkoutEngine.SETTING_SYNC_CURSOR_MS
+    companion object {
+        private const val TAG = "CloudSyncManager"
+
+        /**
+         * Monotonic sync wire protocol version shared with `packages/server-app` (`SYNC_PROTOCOL_VERSION`).
+         * Additive fields remain backward-compatible within the same version; bump only on breaking changes.
+         */
+        const val SYNC_PROTOCOL_VERSION = 1
     }
 }

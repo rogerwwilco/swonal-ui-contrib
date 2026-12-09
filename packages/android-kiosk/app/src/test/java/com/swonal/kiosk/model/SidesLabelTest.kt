@@ -76,6 +76,14 @@ class SidesLabelTest {
     }
 
     @Test
+    fun `a compact Up next line puts the sides word ahead of the name`() {
+        assertEquals("Next · one side: Pallof Press", SidesLabel.compactUpNextTitle("Pallof Press", ExerciseFields.SIDES_ONE_SIDE))
+        assertEquals("Next · alternating: Resisted Dead Bug", SidesLabel.compactUpNextTitle("Resisted Dead Bug", ExerciseFields.SIDES_ALTERNATING))
+        assertEquals("Next: Bench Press", SidesLabel.compactUpNextTitle("Bench Press", ExerciseFields.SIDES_TOGETHER))
+        assertEquals("Next: Bench Press", SidesLabel.compactUpNextTitle("Bench Press", null))
+    }
+
+    @Test
     fun `together moves and unknown values keep today's set line`() {
         val today = "Set 1 of 2 • Target 12 reps"
         assertEquals(today, SidesLabel.setLine(step(), ExerciseFields.SIDES_TOGETHER))

@@ -54,16 +54,6 @@ data class WeightLimits(
     /** Highest weight as the dial shows it in [unit] (kg: [Units.lbToKg]). */
     fun maxDisplay(unit: String): Double = Units.formatDisplayWeight(maxLb, unit)
 
-    /**
-     * The routine builder's weight button: up one step (5 lb / 2.5 kg), back to the bottom of the
-     * range after the top.
-     */
-    fun nextRoutineWeightDisplay(currentDisplay: Double, unit: String): Double {
-        val step = if (Units.isKg(unit)) 2.5 else 5.0
-        val next = currentDisplay + step
-        return if (next > maxDisplay(unit) + 1e-9) minDisplay(unit) else next
-    }
-
     private fun format(value: Double): String =
         String.format(Locale.US, "%.1f", value).removeSuffix(".0")
 

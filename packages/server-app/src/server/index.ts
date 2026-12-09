@@ -31,6 +31,7 @@ import { prisma } from './db';
 import { seedDatabase } from '../../prisma/seed';
 import { reconcileExerciseCatalog } from './services/exerciseCatalog';
 import { runStartupSchemaUpgrades } from './services/schemaUpgrade';
+import { LiveHeartRateStore } from './services/heartRate';
 import { createSwonalMcpServer, clearPendingQueuedWorkout, getPendingQueuedWorkout } from './mcp/mcpServer';
 import { UnknownExerciseError, unknownExerciseErrorBody } from './services/exerciseValidation';
 import { musicRegistry } from './music/Registry';
@@ -44,7 +45,11 @@ import { createSyncRouter } from './routes/syncRoutes';
 import { startScheduledBackupLoop } from './services/backupService';
 import { getServerConfig } from './config';
 import { isRequestAuthenticated } from './services/authService';
-import { getEffectivePublicBaseUrl } from './services/runtimeSettings';
+import {
+  getEffectivePublicBaseUrl,
+  getExperimentalModesEnabled,
+  setExperimentalModesEnabled,
+} from './services/runtimeSettings';
 import { sessionCoordinator } from './services/sessionState';
 import { ROTATION_REFUSAL_MATCH_MS, rotationWeightHold } from './services/rotationWeight';
 import { homeAssistantBus } from './integrations/homeAssistantBus';
@@ -102,11 +107,18 @@ export async function createSwonalServer(
     console.error('[catalog] exercise catalog reconcile failed:', err);
   }
 
-  // Auto-seed fresh SQLite databases cleanly (essential for first Docker boot)
-  const existingUsers = await prisma.user.count();
-  if (existingUsers === 0) {
-    await seedDatabase(prisma);
+  // Auto-seed demo profiles only in standalone/kiosk server mode.
+  // In sync-hub mode (Docker Home/Cloud Sync Hub), keep the database clean with only the built-in
+  // exercise catalog (already reconciled above) so default demo users (Alex & Taylor) never
+  // pollute or overwrite real Tonal lifter profiles on first sync.
+  if (serverConfig.SWONAL_SERVER_MODE !== 'sync-hub') {
+    const existingUsers = await prisma.user.count();
+    if (existingUsers === 0) {
+      await seedDatabase(prisma);
+    }
   }
+
+  await sessionCoordinator.selectFallbackIfMissing(prisma);
 
   const daemonHttpUrl =
     options.daemonHttpUrl ?? serverConfig.TONAL_DAEMON_URL;
@@ -433,8 +445,88 @@ export async function createSwonalServer(
     });
   };
 
+  const resetOutgoingReps = () => sendToDaemon({ type: 'reset_reps' });
+  sessionCoordinator.on('work_in_lifter_changing', resetOutgoingReps);
   sessionCoordinator.on('state_changed', onStateChanged);
   sessionCoordinator.on('workout_queued', onWorkoutQueued);
+
+  let experimentalModesQueue: Promise<unknown> = Promise.resolve();
+
+  const canSendDaemonBearerToken = (urlStr: string): boolean => {
+    try {
+      const u = new URL(urlStr);
+      if (u.protocol === 'https:') return true;
+      const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+    } catch {
+      return false;
+    }
+  };
+
+  const postExperimentalModesToDaemon = async (enabled: boolean): Promise<boolean> => {
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const daemonToken = (process.env.DAEMON_API_TOKEN ?? '').trim();
+      if (daemonToken && canSendDaemonBearerToken(daemonHttpUrl)) {
+        headers.Authorization = `Bearer ${daemonToken}`;
+      }
+      const resp = await fetch(`${daemonHttpUrl}/api/motor/experimental-modes`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ enabled }),
+        signal: AbortSignal.timeout(2000),
+      });
+      if (!resp.ok) {
+        console.warn(`[daemon] experimental-modes sync failed with HTTP ${resp.status}`);
+        return false;
+      }
+      return true;
+    } catch (err) {
+      console.warn('[daemon] experimental-modes sync failed:', err instanceof Error ? err.message : err);
+      return false;
+    }
+  };
+
+  const enqueueExperimentalModesOp = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = experimentalModesQueue.then(fn, fn);
+    experimentalModesQueue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  };
+
+  const updateExperimentalModes = (enabled: boolean): Promise<{ ok: boolean; enabled: boolean }> =>
+    enqueueExperimentalModesOp(async () => {
+      if (!enabled) {
+        // Persist opt-out immediately so a failed daemon revert can never replay a stale opt-in on reconnect.
+        const saved = setExperimentalModesEnabled(false);
+        broadcastToClients({ type: 'experimental_modes_updated', enabled: saved });
+        if (daemonConnected) {
+          const synced = await postExperimentalModesToDaemon(false);
+          if (!synced) {
+            return { ok: false, enabled: saved };
+          }
+        }
+        return { ok: true, enabled: saved };
+      }
+      if (daemonConnected) {
+        const synced = await postExperimentalModesToDaemon(true);
+        if (!synced) {
+          return { ok: false, enabled: getExperimentalModesEnabled() };
+        }
+      }
+      const saved = setExperimentalModesEnabled(true);
+      broadcastToClients({ type: 'experimental_modes_updated', enabled: saved });
+      return { ok: true, enabled: saved };
+    });
+
+  const syncPersistedExperimentalModesOnReconnect = (): void => {
+    void enqueueExperimentalModesOp(async () => {
+      if (!daemonConnected) return;
+      await postExperimentalModesToDaemon(getExperimentalModesEnabled());
+    });
+  };
 
   const connectToDaemon = () => {
     if (closing || !connectDaemonWs) return;
@@ -446,6 +538,7 @@ export async function createSwonalServer(
         daemonConnected = true;
         broadcastToClients({ type: 'daemon_status', connected: true });
         ws.send(JSON.stringify({ type: 'ping' }));
+        syncPersistedExperimentalModesOnReconnect();
       });
 
       ws.on('message', (raw) => {
@@ -571,6 +664,7 @@ export async function createSwonalServer(
     browserClients.add(client);
     lastClientPingAt = Date.now();
     client.send(JSON.stringify({ type: 'daemon_status', connected: daemonConnected }));
+    client.send(JSON.stringify({ type: 'tonal_sync_status', connected: tonalSyncClients.size > 0 }));
     client.send(
       JSON.stringify({ type: 'session_state', state: sessionCoordinator.getState() })
     );
@@ -578,7 +672,7 @@ export async function createSwonalServer(
     // it as the motor's current state (it can be the startup default or predate a daemon restart).
     client.send(JSON.stringify({ ...latestTelemetry, snapshot: true }));
 
-    client.on('message', (raw) => {
+    client.on('message', async (raw) => {
       try {
         const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
         const type = String(msg.type || '');
@@ -665,8 +759,27 @@ export async function createSwonalServer(
             }
             if (msg.profile !== undefined) {
               const p = String(msg.profile).trim().toUpperCase();
-              if (!['STANDARD', 'ECCENTRIC', 'CHAINS', 'SPOTTER', 'BURNOUT', 'SMART_FLEX'].includes(p)) {
+              const standardProfiles = ['STANDARD', 'ECCENTRIC', 'CHAINS', 'SPOTTER', 'BURNOUT', 'SMART_FLEX'];
+              const experimentalProfiles = [
+                'BELL_ECCENTRIC',
+                'REVERSE_CHAINS_ECCENTRIC',
+                'CHAINS_ECCENTRIC',
+                'QUADRATIC_ECCENTRIC',
+                'PERTURBATION',
+                'REVERSE_CHAINS',
+                'ECCENTRIC_REDUCTION',
+              ];
+              if (!standardProfiles.includes(p) && !experimentalProfiles.includes(p)) {
                 client.send(JSON.stringify({ type: 'error', message: `Invalid weight profile: ${msg.profile}` }));
+                return;
+              }
+              if (experimentalProfiles.includes(p) && !getExperimentalModesEnabled()) {
+                client.send(
+                  JSON.stringify({
+                    type: 'error',
+                    message: 'Experimental resistance modes are disabled; opt in from Admin settings first',
+                  })
+                );
                 return;
               }
               msg.profile = p.toLowerCase();
@@ -749,10 +862,13 @@ export async function createSwonalServer(
         if (type === 'set_active_user' && typeof msg.userId === 'string') {
           sessionCoordinator.setActiveUser(msg.userId);
         } else if (type === 'set_partner_mode') {
-          sessionCoordinator.setPartnerMode(
+          const applied = await sessionCoordinator.setPartnerModeFromClient(
+            prisma,
             Boolean(msg.enabled),
-            Array.isArray(msg.partnerUserIds) ? (msg.partnerUserIds as string[]) : undefined
+            Array.isArray(msg.partnerUserIds) ? (msg.partnerUserIds as string[]) : undefined,
+            typeof msg.expectedActiveUserId === 'string' ? msg.expectedActiveUserId : undefined
           );
+          if (!applied) client.send(JSON.stringify({ type: 'session_state', state: sessionCoordinator.getState() }));
         } else if (type === 'skip_rest_timer') {
           sessionCoordinator.setRestTimer(null);
         } else if (type === 'start_rest_timer') {
@@ -795,6 +911,7 @@ export async function createSwonalServer(
       return;
     }
     tonalSyncClients.add(client);
+    broadcastToClients({ type: 'tonal_sync_status', connected: tonalSyncClients.size > 0 });
     client.send(JSON.stringify({ type: 'sync_hello', serverTimeMs: Date.now() }));
     void getPendingQueuedWorkout()
       .then((pending) => {
@@ -823,6 +940,37 @@ export async function createSwonalServer(
         } else if (type === 'ack_queued_workout') {
           const queuedAt = typeof msg.queuedAt === 'string' ? msg.queuedAt : undefined;
           void clearPendingQueuedWorkout(queuedAt);
+        } else if (type === 'heart_rate') {
+          if (msg.heartRate === null) {
+            liveHeartRate.clear();
+            broadcastToClients({ type: 'heart_rate', heartRate: null });
+          } else if (typeof msg.heartRate === 'object' && msg.heartRate !== null) {
+            const hr = msg.heartRate as Record<string, unknown>;
+            if (typeof hr.bpm === 'number' && Number.isFinite(hr.bpm) && hr.bpm >= 25 && hr.bpm <= 250) {
+              const rawBounds = (hr.zones as { lowerBounds?: unknown } | undefined)?.lowerBounds;
+              const validZones =
+                Array.isArray(rawBounds) &&
+                rawBounds.length === 4 &&
+                rawBounds.every((n) => typeof n === 'number' && Number.isInteger(n) && n >= 40 && n <= 240) &&
+                rawBounds[0] < rawBounds[1] &&
+                rawBounds[1] < rawBounds[2] &&
+                rawBounds[2] < rawBounds[3]
+                  ? { lowerBounds: rawBounds as [number, number, number, number] }
+                  : undefined;
+              const snap = liveHeartRate.record(hr.bpm, {
+                source: typeof hr.source === 'string' ? hr.source.slice(0, 32) : 'ble',
+                sensorName: typeof hr.sensorName === 'string' ? hr.sensorName.slice(0, 80) : null,
+                userId: typeof hr.userId === 'string' ? hr.userId.slice(0, 120) : null,
+                zones: validZones,
+                zone: typeof hr.zone === 'number' ? hr.zone : undefined,
+                zoneName: typeof hr.zoneName === 'string' ? hr.zoneName.slice(0, 32) : undefined,
+                expiresInMs: typeof hr.expiresInMs === 'number' ? hr.expiresInMs : undefined,
+              });
+              if (snap) {
+                broadcastToClients({ type: 'heart_rate', heartRate: snap });
+              }
+            }
+          }
         }
       } catch {
         // Ignore invalid /ws/sync messages
@@ -831,8 +979,11 @@ export async function createSwonalServer(
 
     client.on('close', () => {
       tonalSyncClients.delete(client);
+      broadcastToClients({ type: 'tonal_sync_status', connected: tonalSyncClients.size > 0 });
     });
   });
+
+  const liveHeartRate = new LiveHeartRateStore();
 
   // REST Routes
   app.use('/api/auth', createAuthRouter());
@@ -861,12 +1012,17 @@ export async function createSwonalServer(
   );
   app.use(
     '/api',
-    createApiRouter({
-      sendToDaemon,
-      broadcastToClients,
-      isDaemonConnected: () => daemonConnected,
-      disableResistance,
-    })
+    createApiRouter(
+      {
+        sendToDaemon,
+        broadcastToClients,
+        isDaemonConnected: () => daemonConnected,
+        isTonalSyncConnected: () => tonalSyncClients.size > 0,
+        disableResistance,
+        updateExperimentalModes,
+      },
+      liveHeartRate
+    )
   );
   app.use('/api/music', createMusicRouter(broadcastToClients));
   app.use('/api/spotify', createSpotifyRouter(broadcastToClients));
@@ -982,6 +1138,8 @@ export async function createSwonalServer(
     app.get(
       [
         '/',
+        '/kiosk',
+        '/kiosk/*',
         '/companion',
         '/companion/*',
         '/settings',
@@ -996,7 +1154,7 @@ export async function createSwonalServer(
       }
     );
   } else {
-    app.get(['/', '/companion'], (_req, res) => {
+    app.get(['/', '/kiosk', '/companion'], (_req, res) => {
       res
         .status(200)
         .send(
@@ -1036,6 +1194,7 @@ export async function createSwonalServer(
     browserClientCount: () => browserClients.size,
     close: async () => {
       closing = true;
+      sessionCoordinator.off('work_in_lifter_changing', resetOutgoingReps);
       sessionCoordinator.off('state_changed', onStateChanged);
       sessionCoordinator.off('workout_queued', onWorkoutQueued);
       if (reconnectTimer) clearTimeout(reconnectTimer);

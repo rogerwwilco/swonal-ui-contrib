@@ -26,7 +26,18 @@ logger = logging.getLogger("tonal-daemon.motor")
 # What the kiosk/companion says is attached; the Tonal does not detect attachments. It only
 # changes behaviour in one place: the bar-tilt cutout runs with BAR and nothing else.
 VALID_ACCESSORIES = {"HANDLES", "BAR", "ROPE", "ANKLE_STRAPS", "BODYWEIGHT"}
-VALID_PROFILES = {"standard", "eccentric", "chains", "spotter", "burnout", "smart_flex"}
+STANDARD_PROFILES = {"standard", "eccentric", "chains", "spotter", "burnout", "smart_flex"}
+EXPERIMENTAL_PROFILES = {
+    "bell_eccentric",
+    "reverse_chains_eccentric",
+    "chains_eccentric",
+    "quadratic_eccentric",
+    "perturbation",
+    "reverse_chains",
+    "eccentric_reduction",
+}
+MODIFIER_PROFILES = {"eccentric", "chains", "smart_flex"} | EXPERIMENTAL_PROFILES
+VALID_PROFILES = STANDARD_PROFILES | EXPERIMENTAL_PROFILES
 
 MSG_CART_POSITION = 0x1020
 MSG_COLUMN_ROTATION = 0x1021
@@ -373,6 +384,8 @@ class MotorBridge:
         self.bar_tilt_threshold = float(safety_cfg.get("bar_tilt_threshold_delta", 35.0))
         self.bar_tilt_dwell_ms = float(safety_cfg.get("bar_tilt_dwell_ms", 250.0))
         self.inactivity_cutoff_sec = float(safety_cfg.get("inactivity_cutoff_sec", 45.0))
+        self.experimental_modes_enabled = bool(safety_cfg.get("experimental_modes_enabled", False))
+        self._pending_experimental_revert = False
         self.watchdog_timeout_sec = float(
             config.get("daemon", {}).get("watchdog_timeout_sec", 5.0)
         )
@@ -451,6 +464,8 @@ class MotorBridge:
         # (e.g. a handle button it handles in firmware) while weight_enabled stays False,
         # which would bypass the watchdog and inactivity cutoffs.
         self._last_enable_cmd_ts: float = 0.0
+        self._last_disable_telemetry_obj: Any = None
+        self._disengage_needs_confirmation: bool = False
         self._uncommanded_latch_since: Optional[float] = None
         self._last_uncommanded_alert_ts: float = 0.0
         self._connected_ble_accessories: dict[int, dict[str, Any]] = {}
@@ -1094,13 +1109,22 @@ class MotorBridge:
             raise ValueError("Cannot change resistance: motor board link lost (reconnecting)")
         if profile not in VALID_PROFILES:
             raise ValueError(f"Unsupported resistance profile: {profile}")
+        if profile in EXPERIMENTAL_PROFILES and not self.experimental_modes_enabled:
+            raise ValueError(
+                f"Experimental resistance mode '{profile}' is disabled; opt in from Admin & System settings first"
+            )
         if modifier_pct < 0 or modifier_pct > 100:
             raise ValueError(f"Modifier percentage out of bounds: {modifier_pct}")
         if not math.isfinite(weight_lb):
             raise ValueError(f"Non-finite resistance requested: {weight_lb}")
 
+        effective_mod = (
+            min(60, modifier_pct)
+            if (profile in ("eccentric", "smart_flex") or profile in EXPERIMENTAL_PROFILES)
+            else modifier_pct
+        )
         multiplier = 1.0 + (
-            modifier_pct / 100.0 if profile in ("eccentric", "chains", "smart_flex") else 0.0
+            effective_mod / 100.0 if profile in MODIFIER_PROFILES else 0.0
         )
         total_load = weight_lb * multiplier
         if not math.isfinite(total_load) or total_load > self.max_weight or weight_lb < self.min_weight:
@@ -1109,47 +1133,66 @@ class MotorBridge:
                 f"({self.min_weight}-{self.max_weight}lb)"
             )
 
+        previous_state = (self.target_weight_lb, self.profile_mode, self.modifier_pct)
         self.target_weight_lb = round(float(weight_lb), 1)
         self.profile_mode = profile
-        self.modifier_pct = int(modifier_pct)
+        self.modifier_pct = int(effective_mod if profile in MODIFIER_PROFILES else modifier_pct)
         self.last_interaction = time.monotonic()
 
         if self._controller and not self.mock_mode:
-            if hasattr(self._controller, "configure_resistance") and callable(
-                self._controller.configure_resistance
-            ):
-                try:
-                    from swolectl.messages import ResistanceMode, ResistanceProfile
+            try:
+                if hasattr(self._controller, "configure_resistance") and callable(
+                    self._controller.configure_resistance
+                ):
+                    try:
+                        from swolectl.messages import ResistanceMode, ResistanceProfile
 
-                    mode_map = {
-                        "standard": ResistanceMode.BASIC,
-                        "eccentric": ResistanceMode.ECCENTRIC,
-                        "chains": ResistanceMode.CHAINS,
-                        "spotter": ResistanceMode.SPOTTER,
-                        "burnout": ResistanceMode.DROP_SET,
-                        "smart_flex": ResistanceMode.SMART_FLEX,
-                    }
-                    sw_mode = mode_map.get(self.profile_mode, ResistanceMode.BASIC)
-                    intensity = float(self.modifier_pct)
-                    if sw_mode in (ResistanceMode.ECCENTRIC, ResistanceMode.SMART_FLEX):
-                        intensity = min(60.0, intensity)
-                    profile_obj = ResistanceProfile.for_mode(
-                        self.target_weight_lb,
-                        sw_mode,
-                        intensity_percent=intensity,
+                        mode_map = {
+                            "standard": ResistanceMode.BASIC,
+                            "eccentric": ResistanceMode.ECCENTRIC,
+                            "chains": ResistanceMode.CHAINS,
+                            "spotter": ResistanceMode.SPOTTER,
+                            "burnout": ResistanceMode.DROP_SET,
+                            "smart_flex": ResistanceMode.SMART_FLEX,
+                            "bell_eccentric": ResistanceMode.BELL_ECCENTRIC,
+                            "reverse_chains_eccentric": ResistanceMode.REVERSE_CHAINS_ECCENTRIC,
+                            "chains_eccentric": ResistanceMode.CHAINS_ECCENTRIC,
+                            "quadratic_eccentric": ResistanceMode.QUADRATIC_ECCENTRIC,
+                            "perturbation": ResistanceMode.PERTURBATION,
+                            "reverse_chains": ResistanceMode.REVERSE_CHAINS,
+                            "eccentric_reduction": ResistanceMode.ECCENTRIC_REDUCTION,
+                        }
+                        sw_mode = mode_map.get(self.profile_mode, ResistanceMode.BASIC)
+                        intensity = float(self.modifier_pct)
+                        if sw_mode is not ResistanceMode.CHAINS:
+                            intensity = min(60.0, intensity)
+                        profile_obj = ResistanceProfile.for_mode(
+                            self.target_weight_lb,
+                            sw_mode,
+                            intensity_percent=intensity,
+                            allow_experimental=self.experimental_modes_enabled,
+                        )
+                        await _finish_even_if_cancelled(
+                            _invoke_controller(self._controller.configure_resistance, profile_obj)
+                        )
+                    except ImportError:
+                        await _finish_even_if_cancelled(
+                            _invoke_controller(
+                                self._controller.configure_resistance, self.target_weight_lb
+                            )
+                        )
+                elif hasattr(self._controller, "set_profile") and callable(self._controller.set_profile):
+                    await _finish_even_if_cancelled(
+                        _invoke_controller(
+                            self._controller.set_profile,
+                            weight_lb=self.target_weight_lb,
+                            mode=self.profile_mode,
+                            modifier_pct=self.modifier_pct,
+                        )
                     )
-                    await _invoke_controller(self._controller.configure_resistance, profile_obj)
-                except ImportError:
-                    await _invoke_controller(
-                        self._controller.configure_resistance, self.target_weight_lb
-                    )
-            elif hasattr(self._controller, "set_profile") and callable(self._controller.set_profile):
-                await _invoke_controller(
-                    self._controller.set_profile,
-                    weight_lb=self.target_weight_lb,
-                    mode=self.profile_mode,
-                    modifier_pct=self.modifier_pct,
-                )
+            except Exception:
+                self.target_weight_lb, self.profile_mode, self.modifier_pct = previous_state
+                raise
 
     def _check_disengaged_for_load(self) -> None:
         """Raise MotorLoadRefused unless a ``require_disengaged`` load may go to the motor now."""
@@ -1193,6 +1236,23 @@ class MotorBridge:
                 self._check_disengaged_for_load()
             await self._set_target_weight_unlocked(weight_lb, profile, modifier_pct)
 
+    def _board_disengage_confirmed(self) -> bool:
+        """True only when resistance is confirmed disengaged (including a fresh board frame after disable)."""
+        if self.weight_enabled:
+            return False
+        if self.mock_mode or self._controller is None:
+            return True
+        if self._link_lost:
+            return False
+        sample = getattr(self._controller, "telemetry", None)
+        if getattr(sample, "device_enabled", None) is not False:
+            return False
+        if self._disengage_needs_confirmation:
+            if sample is self._last_disable_telemetry_obj:
+                return False
+            self._disengage_needs_confirmation = False
+        return True
+
     async def _enable_resistance_unlocked(self) -> None:
         if self._link_lost and not self.mock_mode:
             raise RuntimeError("Cannot enable resistance: motor board link lost (reconnecting)")
@@ -1202,6 +1262,18 @@ class MotorBridge:
             raise RuntimeError("Cannot enable resistance: Motor controller in FAULT state")
         if self.state == "STOCK_MODE":
             raise RuntimeError("Cannot enable resistance while in STOCK_MODE")
+        # If experimental modes were disabled while a lift was in progress (or an earlier revert
+        # write failed), ensure the motor never re-engages with a stale experimental profile.
+        # Never mutate the profile if weight is already engaged (e.g., repeated enable_weight).
+        if (not self.experimental_modes_enabled and self.profile_mode in EXPERIMENTAL_PROFILES) or (
+            self._pending_experimental_revert
+        ):
+            if self.weight_enabled or self._hardware_reports_engaged():
+                return
+            if not self._board_disengage_confirmed():
+                raise RuntimeError("Cannot reset experimental profile before board disengagement is confirmed")
+            await self._set_target_weight_unlocked(self.target_weight_lb, "standard", 0)
+            self._pending_experimental_revert = False
         self._last_enable_cmd_ts = time.monotonic()
         if self._controller and not self.mock_mode:
             if getattr(self._controller, "configured_profile", None) is None:
@@ -1279,6 +1351,8 @@ class MotorBridge:
                 "(the reconnect disengages first; use the power switch if in doubt)"
             )
         if self._controller and not self.mock_mode:
+            self._last_disable_telemetry_obj = getattr(self._controller, "telemetry", None)
+            self._disengage_needs_confirmation = True
             try:
                 if hasattr(self._controller, "disable_resistance") and callable(
                     self._controller.disable_resistance
@@ -1416,6 +1490,35 @@ class MotorBridge:
         weight_enabled, but that is no latch reading, so a second press must not be taken for an
         engage request."""
         return self.weight_enabled or (self.state == "FAULT" and self._hardware_reports_engaged())
+
+    async def set_experimental_modes_enabled(self, enabled: bool) -> dict:
+        """Enable or disable experimental unverified Tonal V1 firmware ROM curve modes.
+
+        When disabling while an experimental mode is selected and weight is disengaged,
+        automatically reverts the active profile back to ``standard``. If weight is engaged
+        or the revert write fails, marks ``_pending_experimental_revert`` so the next enable
+        must successfully configure ``standard`` before engaging.
+        """
+        async with self._cmd_lock:
+            self.experimental_modes_enabled = bool(enabled)
+            if self.experimental_modes_enabled:
+                if self.profile_mode in EXPERIMENTAL_PROFILES:
+                    self._pending_experimental_revert = False
+            else:
+                configured = getattr(self._controller, "configured_profile", None)
+                configured_is_exp = bool(
+                    configured is not None and (getattr(configured, "flags", 0) & 0x1F) in {1, 2, 3, 5, 6, 7, 8}
+                )
+                if self.profile_mode in EXPERIMENTAL_PROFILES or configured_is_exp:
+                    self._pending_experimental_revert = True
+                    if self._board_disengage_confirmed():
+                        await self._set_target_weight_unlocked(self.target_weight_lb, "standard", 0)
+                        self._pending_experimental_revert = False
+            return {
+                "status": "ok",
+                "experimental_modes_enabled": self.experimental_modes_enabled,
+                "profile_mode": self.profile_mode,
+            }
 
     async def toggle_resistance(self, from_button: bool = False) -> bool:
         """Toggle weight ON/OFF and return resulting enabled state.
@@ -1925,6 +2028,7 @@ class MotorBridge:
     def _mark_disengaged(self) -> None:
         """After bring_up(disable_first=True) succeeded: weight off, safety timers restarted."""
         self.weight_enabled = False
+        self._disengage_needs_confirmation = False
         self._bar_tilt_start_time = None
         self._last_cable_activity_ts = time.monotonic()
         self._last_activity_cable_pos = None

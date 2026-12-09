@@ -4,6 +4,7 @@ from __future__ import annotations
 from .controller import BringUpError, Controller, ControllerError, SafetyError, SafetyPolicy
 from .frame import Frame, FrameStream, ProtocolError
 from .messages import (
+    EXPERIMENTAL_RESISTANCE_MODES,
     ArmPosition,
     CartPosition,
     ColumnRotation,
@@ -15,6 +16,7 @@ from .messages import (
 )
 
 __all__ = [
+    "EXPERIMENTAL_RESISTANCE_MODES",
     "ArmPosition",
     "BringUpError",
     "CartPosition",

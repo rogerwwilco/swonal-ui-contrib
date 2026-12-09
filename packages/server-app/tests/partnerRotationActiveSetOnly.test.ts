@@ -135,6 +135,18 @@ describe('Partner Work-In rotation only for the active set', () => {
     expect(broadcasts.some((m) => m.type === 'partner_rotated')).toBe(true);
   });
 
+  it('resets reps on deletion before the fallback lifter takes over', async () => {
+    const outgoing = await prisma.user.create({ data: { name: 'Outgoing lifter' } });
+    sessionCoordinator.setPartnerMode(true, [outgoing.id, DEFAULT_USERS.USER_TWO_ID]);
+    const before = sessionCoordinator.getState();
+    sent.length = 0;
+    const response = await fetch(`${baseUrl}/api/users/${outgoing.id}`, { method: 'DELETE' });
+    expect(response.status).toBe(200);
+    expect(sent.filter(msg => msg.type === 'reset_reps')).toHaveLength(1);
+    expect(sessionCoordinator.getState().activeUserId).not.toBe(outgoing.id);
+    expect(sessionCoordinator.workInHandoffSince(before).resetReps).toBe(false);
+  });
+
   it("holds the logging client's next step for a second log of a set that already rotated", async () => {
     // Two web clients both auto-log lifter one's set on the same weight-off frame: the first rotates.
     const active = await startSession();

@@ -1,5 +1,6 @@
 package com.swonal.kiosk.db.history
 
+import androidx.sqlite.SQLiteConnection
 import com.swonal.kiosk.db.SwonalDatabase
 import com.swonal.kiosk.db.useStmt
 import com.swonal.kiosk.history.HistoryCalendar
@@ -147,8 +148,10 @@ suspend fun SwonalDatabase.historyMostDoneExercise(
     userId: String,
     fromMs: Long = 0L,
     untilMs: Long = Long.MAX_VALUE
-): MostDoneExercise? = withDb { c ->
-    c.prepare(
+): MostDoneExercise? = withDb { c -> historyMostDoneExerciseUnlocked(c, userId, fromMs, untilMs) }
+
+private fun SwonalDatabase.historyMostDoneExerciseUnlocked(c: SQLiteConnection, userId: String, fromMs: Long, untilMs: Long): MostDoneExercise? {
+    return c.prepare(
         """
         SELECT sl.exercise_id, ex.name, COUNT(DISTINCT ws.id) AS n_workouts, COUNT(*) AS n_sets
         $LIFETIME_OWN_SETS
@@ -170,10 +173,13 @@ suspend fun SwonalDatabase.historyMostDoneExercise(
  * Bucketed by the workout's start like every other number here, and limited to live sets.
  * Like the other PR-log readers, it first replays exercises marked stale (see [PrLog.replayMarkedUnlocked]).
  */
-suspend fun SwonalDatabase.historyPrCountInRange(userId: String, fromMs: Long, untilMs: Long): Int = withDb { c ->
+suspend fun SwonalDatabase.historyPrCountInRange(userId: String, fromMs: Long, untilMs: Long): Int =
+    withDb { c -> historyPrCountInRangeUnlocked(c, userId, fromMs, untilMs) }
+
+private fun historyPrCountInRangeUnlocked(c: SQLiteConnection, userId: String, fromMs: Long, untilMs: Long): Int {
     // An exercise that switched to or from bodyweight is replayed first, so its events are current.
     PrLog.replayMarkedUnlocked(c)
-    c.prepare(
+    return c.prepare(
         """
         SELECT COUNT(*)
         FROM pr_events pe
@@ -197,55 +203,72 @@ suspend fun SwonalDatabase.historyPrCountInRange(userId: String, fromMs: Long, u
  * Matched as the PR log does: case-insensitive, ignoring surrounding spaces, tabs and line breaks.
  */
 suspend fun SwonalDatabase.historyExerciseWorkoutBests(userId: String, fromMs: Long, untilMs: Long): List<ExerciseWorkoutBest> =
-    withDb { c ->
-        c.prepare(
-            """
-            SELECT sl.exercise_id, ex.name, ws.id, $LIFETIME_STARTED_AT, MAX(sl.weight_lb)
-            $LIFETIME_OWN_SETS
-              AND sl.reps_completed >= 1
-              AND UPPER(TRIM(COALESCE(ex.accessory, ''), char(32, 9, 10, 13))) <> '${Accessories.BODYWEIGHT}'
-              AND $LIFETIME_STARTED_AT >= ? AND $LIFETIME_STARTED_AT < ?
-            GROUP BY sl.exercise_id, ws.id
-            """.trimIndent()
-        ).useStmt { s ->
-            s.bindText(1, userId)
-            s.bindText(2, lifetimeIsoBound(fromMs))
-            s.bindText(3, lifetimeIsoBound(untilMs))
-            val out = ArrayList<ExerciseWorkoutBest>()
-            while (s.step()) {
-                out += ExerciseWorkoutBest(
-                    exerciseId = s.getText(0),
-                    name = getNullableText(s, 1),
-                    sessionId = s.getText(2),
-                    startMs = IsoTime.parseUtcMs(s.getText(3)),
-                    bestLb = s.getDouble(4)
-                )
-            }
-            out
-        }
-    }
+    withDb { c -> historyExerciseWorkoutBestsUnlocked(c, userId, fromMs, untilMs) }
 
-/** All-time numbers for the Lifetime tab. */
-suspend fun SwonalDatabase.historyLifetime(userId: String, nowMs: Long, tz: TimeZone): LifetimeStats {
-    val workouts = historyWorkouts(userId, 0L, Long.MAX_VALUE)
-    return LifetimeStats(
+private fun SwonalDatabase.historyExerciseWorkoutBestsUnlocked(
+    c: SQLiteConnection,
+    userId: String,
+    fromMs: Long,
+    untilMs: Long
+): List<ExerciseWorkoutBest> {
+    return c.prepare(
+        """
+        SELECT sl.exercise_id, ex.name, ws.id, $LIFETIME_STARTED_AT, MAX(sl.weight_lb)
+        $LIFETIME_OWN_SETS
+          AND sl.reps_completed >= 1
+          AND UPPER(TRIM(COALESCE(ex.accessory, ''), char(32, 9, 10, 13))) <> '${Accessories.BODYWEIGHT}'
+          AND $LIFETIME_STARTED_AT >= ? AND $LIFETIME_STARTED_AT < ?
+        GROUP BY sl.exercise_id, ws.id
+        """.trimIndent()
+    ).useStmt { s ->
+        s.bindText(1, userId)
+        s.bindText(2, lifetimeIsoBound(fromMs))
+        s.bindText(3, lifetimeIsoBound(untilMs))
+        val out = ArrayList<ExerciseWorkoutBest>()
+        while (s.step()) {
+            out += ExerciseWorkoutBest(
+                exerciseId = s.getText(0),
+                name = getNullableText(s, 1),
+                sessionId = s.getText(2),
+                startMs = IsoTime.parseUtcMs(s.getText(3)),
+                bestLb = s.getDouble(4)
+            )
+        }
+        out
+    }
+}
+
+/**
+ * All-time numbers for the Lifetime tab, read under one lock so a sync write can't land between
+ * them (the totals, streak, most-done exercise and years all come from one state of the database).
+ */
+suspend fun SwonalDatabase.historyLifetime(userId: String, nowMs: Long, tz: TimeZone): LifetimeStats = withDb { c ->
+    val workouts = historyWorkoutsUnlocked(c, userId, 0L, Long.MAX_VALUE)
+    afterLifetimeWorkoutsForTest?.invoke()
+    LifetimeStats(
         totals = HistoryRules.totalsOf(workouts),
-        longestStreakWeeks = historyWeeklyStreak(userId, nowMs, tz).longest,
+        longestStreakWeeks = historyWeeklyStreakUnlocked(c, userId, nowMs, tz).longest,
         firstWorkoutMs = workouts.minOfOrNull { it.startMs },
-        mostDone = historyMostDoneExercise(userId),
-        years = LifetimeRules.yearsOf(historyWorkoutDayKeys(userId, tz))
+        mostDone = historyMostDoneExerciseUnlocked(c, userId, 0L, Long.MAX_VALUE),
+        years = LifetimeRules.yearsOf(historyWorkoutDayKeysUnlocked(c, userId, tz))
     )
 }
 
-/** The lifter's year in review for local calendar [year]. */
+/**
+ * The lifter's year in review for local calendar [year], read under one lock so a sync write can't
+ * land between the totals, the PR count and the per-workout bests.
+ */
 suspend fun SwonalDatabase.historyYearInReview(userId: String, year: Int, tz: TimeZone): YearInReview {
     val range = LifetimeRules.yearPeriod(year, tz)
-    val workouts = historyWorkouts(userId, range.startMs, range.endMs)
-    return YearInReview(
-        year = year,
-        totals = HistoryRules.totalsOf(workouts),
-        prs = historyPrCountInRange(userId, range.startMs, range.endMs),
-        bestMonth = LifetimeRules.bestMonth(workouts, tz),
-        mostImproved = LifetimeRules.mostImproved(historyExerciseWorkoutBests(userId, range.startMs, range.endMs))
-    )
+    return withDb { c ->
+        val workouts = historyWorkoutsUnlocked(c, userId, range.startMs, range.endMs)
+        afterLifetimeWorkoutsForTest?.invoke()
+        YearInReview(
+            year = year,
+            totals = HistoryRules.totalsOf(workouts),
+            prs = historyPrCountInRangeUnlocked(c, userId, range.startMs, range.endMs),
+            bestMonth = LifetimeRules.bestMonth(workouts, tz),
+            mostImproved = LifetimeRules.mostImproved(historyExerciseWorkoutBestsUnlocked(c, userId, range.startMs, range.endMs))
+        )
+    }
 }

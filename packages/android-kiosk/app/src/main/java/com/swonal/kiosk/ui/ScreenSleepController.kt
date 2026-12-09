@@ -28,6 +28,7 @@ import com.swonal.kiosk.theme.SwonalPalette
 import com.swonal.kiosk.theme.SwonalThemeTokens
 import com.swonal.kiosk.util.IdleActivityTracker
 import com.swonal.kiosk.util.ScreenSleepPolicy
+import com.swonal.kiosk.util.SleepEngageGate
 import com.swonal.kiosk.util.WeightOffConfirmation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -42,7 +43,11 @@ import kotlinx.coroutines.launch
  *
  * "Sleep" blanks the screen instead of turning the display off: a black full-screen overlay
  * with the backlight forced to its minimum. The display stays on, so a touch anywhere wakes
- * it (a real screen-off on Android 6 disables the touchscreen and needs the power button).
+ * it. A real screen-off isn't used: on a Tonal V1 it also cuts power to the USB hub in front
+ * of the motor board, so the motor link would drop for the whole sleep. Android 6 won't take
+ * a window's brightness below its minimum (10/255 on a V1), so with root and "Turn the screen
+ * fully off while sleeping" on, [ScreenBacklight] also writes 0 to the backlight node and
+ * restores it before the overlay goes away on wake.
  * Because the kiosk never leaves the foreground, the UI heartbeat stays alive. Any activity
  * while blanked (Companion command, voice, cable or arm movement) or a blocking condition
  * wakes the screen within one tick.
@@ -63,6 +68,9 @@ class ScreenSleepController(private val activity: AppCompatActivity) {
         activity.getSystemService(Context.POWER_SERVICE) as PowerManager
 
     private var warningDialog: ScreenSleepWarningDialog? = null
+
+    /** Keeps engaging blocked while an overlay is on screen, including while it waits to go on wake. */
+    private val engageGate = SleepEngageGate { app.repository.setEngageBlockedWhileAsleep(it) }
     private var blankOverlay: ScreenBlankOverlay? = null
     private var cableBaselineLeft: Double? = null
     private var cableBaselineRight: Double? = null
@@ -96,7 +104,7 @@ class ScreenSleepController(private val activity: AppCompatActivity) {
         // request is stale: give up instead of blanking or touching the block again.
         if (generation != stopGeneration) return "Can't sleep right now"
         if (confirmation != WeightOffConfirmation.Result.CONFIRMED_OFF) {
-            if (blankOverlay == null) repo.setEngageBlockedWhileAsleep(false)
+            if (blankOverlay == null) engageGate.releaseWithoutOverlay()
             return if (confirmation == WeightOffConfirmation.Result.STILL_ENGAGED) {
                 "Tonal still reports weight engaged, so it won't sleep. Press WEIGHT OFF and try again."
             } else {
@@ -107,13 +115,13 @@ class ScreenSleepController(private val activity: AppCompatActivity) {
         if (activity.isFinishing || activity.isDestroyed ||
             !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
         ) {
-            repo.setEngageBlockedWhileAsleep(false)
+            engageGate.releaseWithoutOverlay()
             return "Can't sleep right now"
         }
         dismissWarning()
         if (blankOverlay == null) blankScreen()
         if (blankOverlay == null) {
-            repo.setEngageBlockedWhileAsleep(false)
+            engageGate.releaseWithoutOverlay()
             return "Couldn't turn the screen off"
         }
         // The tap on "Sleep" was the last activity; anything noted after this point wakes up.
@@ -127,6 +135,8 @@ class ScreenSleepController(private val activity: AppCompatActivity) {
             activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 // Returning to (or waking up into) the kiosk always starts a fresh countdown.
                 resetIdleState()
+                // Watches for a backlight left at 0 while awake (e.g. a kiosk killed while dark).
+                ScreenBacklight.started(activity, enabled = app.prefs.screenSleepBacklightOff)
                 try {
                     while (isActive) {
                         tick()
@@ -136,6 +146,7 @@ class ScreenSleepController(private val activity: AppCompatActivity) {
                     stopGeneration++
                     dismissWarning()
                     wake()
+                    ScreenBacklight.stopped()
                 }
             }
         }
@@ -174,8 +185,10 @@ class ScreenSleepController(private val activity: AppCompatActivity) {
         trackCableMovement()
 
         // Weight is never left on while asleep (e.g. engaged by the server app straight at the
-        // daemon): turn it off; the blocking check below then wakes the screen.
-        if (blankOverlay != null && app.repository.isWeightCurrentlyEngaged()) {
+        // daemon): turn it off; the blocking check below then wakes the screen. The same holds while
+        // a waking overlay still covers WEIGHT OFF (waiting for the backlight restore): a handle or
+        // bar button press reaches the daemon without passing the kiosk's engage block.
+        if ((blankOverlay != null || engageGate.overlayOnScreen) && app.repository.isWeightCurrentlyEngaged()) {
             app.repository.disableWeight()
         }
 
@@ -301,16 +314,29 @@ class ScreenSleepController(private val activity: AppCompatActivity) {
             IdleActivityTracker.noteActivity()
             return
         }
-        app.repository.setEngageBlockedWhileAsleep(true)
+        engageGate.overlayShown()
+        ScreenBacklight.sleep(activity, enabled = app.prefs.screenSleepBacklightOff)
     }
 
-    /** Removes the blank overlay (restoring brightness) and restarts the idle countdown. */
+    /**
+     * Restores the backlight (if Sleep turned it off), then removes the blank overlay (restoring
+     * brightness), and restarts the idle countdown. The overlay stays up, swallowing touches,
+     * until the backlight is back (at most [com.swonal.kiosk.util.BacklightOffPolicy.RESTORE_WAIT_MS]),
+     * and engaging stays blocked until it's gone: the overlay hides WEIGHT OFF.
+     */
     private fun wake() {
         manualSleepStartedMs = null
-        app.repository.setEngageBlockedWhileAsleep(false)
-        val overlay = blankOverlay ?: return
+        val overlay = blankOverlay
+        if (overlay == null) {
+            engageGate.releaseWithoutOverlay()
+            return
+        }
         blankOverlay = null
-        runCatching { if (overlay.isShowing) overlay.dismiss() }
+        val token = engageGate.wakeStarted()
+        ScreenBacklight.wake {
+            runCatching { if (overlay.isShowing) overlay.dismiss() }
+            engageGate.overlayDismissed(token)
+        }
         IdleActivityTracker.noteActivity()
     }
 
@@ -394,7 +420,8 @@ private class ScreenSleepWarningDialog(
 }
 
 /**
- * The "asleep" screen: solid black, backlight at its minimum, display still on so touch works.
+ * The "asleep" screen: solid black, backlight at its minimum (or off, see [ScreenBacklight]),
+ * display still on so touch works.
  * The first touch wakes it and is swallowed, so it never presses whatever is underneath.
  * Not focusable, so it never steals focus or breaks the kiosk's immersive mode.
  */

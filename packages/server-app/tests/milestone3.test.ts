@@ -5,6 +5,7 @@ import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { DEFAULT_USERS } from '../prisma/seed';
 import { prisma } from '../src/server/db';
 import { createSwonalServer, SwonalServerHandle } from '../src/server/index';
+import { SYNC_PROTOCOL_VERSION } from '../src/server/routes/syncRoutes';
 import { sessionCoordinator } from '../src/server/services/sessionState';
 
 describe('Milestone 3: MCP Server Layer, HTTP SSE, REST API, & Partner Rotation', () => {
@@ -160,6 +161,10 @@ describe('Milestone 3: MCP Server Layer, HTTP SSE, REST API, & Partner Rotation'
   it('handles workout sessions, set logging, and Partner Work-In rotation over REST', async () => {
     const healthResp = await fetch(`${baseUrl}/api/health`);
     expect(healthResp.status).toBe(200);
+    const healthJson = (await healthResp.json()) as { status: string; syncProtocolVersion?: number };
+    expect(healthJson.status).toBe('ok');
+    expect(healthJson.syncProtocolVersion).toBe(SYNC_PROTOCOL_VERSION);
+    expect(healthJson.syncProtocolVersion).toBe(1);
 
     const exResp = await fetch(`${baseUrl}/api/exercises`);
     const exercises = (await exResp.json()) as Array<{ id: string; name: string }>;

@@ -60,9 +60,8 @@ class WeightLimitsTest {
         assertEquals(5.0, Units.stepWeightLb(5.0, 5.0, "LB", only5), 0.001)
         assertEquals(5.0, Units.stepWeightLb(5.0, -1.0, "LB", only5), 0.001)
         assertEquals(5.0, Units.parseDisplayWeightToLb(45.0, "LB", only5), 0.001)
-        // Keypad presets (20 and up) are all above it; the routine builder stays on it
+        // Keypad presets (20 and up) are all above it
         assertTrue(20.0 > only5.maxDisplay("LB"))
-        assertEquals(5.0, only5.nextRoutineWeightDisplay(5.0, "LB"), 0.001)
         // Dial: 5 of 5 is a full ring
         assertEquals(1.0, (5.0 / only5.maxLb).coerceIn(0.025, 1.0), 0.001)
         // A one-value range above 200 lb is empty once capped at 200, so it falls back
@@ -118,20 +117,5 @@ class WeightLimitsTest {
         // Minimum off the 0.5 grid that still fits: 7.2 x 1.5 = 10.8 <= 11, floor(11 / 1.5) = 7.0
         // would be under it
         assertEquals(7.2, Units.clampWeightForDynamicMode(10.0, "chains", 50, WeightLimits(7.2, 11.0)), 0.001)
-    }
-
-    @Test
-    fun `routine builder weight button wraps at the cap`() {
-        assertEquals(60.0, cap60.nextRoutineWeightDisplay(55.0, "LB"), 0.001)
-        assertEquals(5.0, cap60.nextRoutineWeightDisplay(60.0, "LB"), 0.001)
-        // An older routine saved above the cap wraps too, instead of climbing further
-        assertEquals(5.0, cap60.nextRoutineWeightDisplay(80.0, "LB"), 0.001)
-        assertEquals(27.0, cap60.nextRoutineWeightDisplay(24.5, "KG"), 0.001)
-        assertEquals(2.5, cap60.nextRoutineWeightDisplay(27.0, "KG"), 0.001)
-        assertEquals(200.0, WeightLimits.DEFAULT.nextRoutineWeightDisplay(195.0, "LB"), 0.001)
-        // Wraps to the bottom of the range, not a fixed 5 lb / 2.5 kg
-        val from10 = WeightLimits(10.0, 60.0)
-        assertEquals(10.0, from10.nextRoutineWeightDisplay(60.0, "LB"), 0.001)
-        assertEquals(4.5, from10.nextRoutineWeightDisplay(27.0, "KG"), 0.001) // 10 lb shows as 4.5 kg
     }
 }

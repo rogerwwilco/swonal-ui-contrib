@@ -19,13 +19,16 @@ import com.swonal.kiosk.model.AccessoryCatalog
 import com.swonal.kiosk.model.ArmPositionSets
 import com.swonal.kiosk.model.ColorMath
 import com.swonal.kiosk.model.Exercise
+import com.swonal.kiosk.model.RoutineCopy
 import com.swonal.kiosk.model.RoutineListOrder
 import com.swonal.kiosk.model.RoutineSort
 import com.swonal.kiosk.model.SwonalJson
 import com.swonal.kiosk.model.Units
+import com.swonal.kiosk.model.UnknownExerciseException
 import com.swonal.kiosk.model.WorkoutBlock
 import com.swonal.kiosk.model.WorkoutTemplate
 import com.swonal.kiosk.theme.SwonalFonts
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -37,6 +40,8 @@ import kotlinx.coroutines.withContext
  * - Sorts routines (Newest, Recently done, Name A-Z; remembered on this device) and archives them:
  *   archived routines leave the main list for the Archived view, where they can still be started
  *   or restored (their history is untouched)
+ * - Copies a routine to another lifter, or duplicates it for its own lifter, from an inline panel:
+ *   the steps and weights as they are, without the schedule or history
  */
 class WorkoutLibraryDialog : BaseSwonalDialog() {
 
@@ -49,6 +54,10 @@ class WorkoutLibraryDialog : BaseSwonalDialog() {
     private var selectedMuscle = "ALL"
     private var selectedAccessory = "ALL"
     private val expandedGroups = mutableSetOf<String>()
+    /** The routine whose copy panel shows in the Routines tab; null = the routine list. */
+    private var copySourceId: String? = null
+    /** A copy is being written: further copy taps are ignored until it finishes. */
+    private var copyInFlight = false
 
     private lateinit var tabRoutines: TextView
     private lateinit var tabExercises: TextView
@@ -72,12 +81,14 @@ class WorkoutLibraryDialog : BaseSwonalDialog() {
         }
         tabRoutines = makePillButton(routinesTabLabel(), active = true) {
             selectedTab = 0
+            copySourceId = null
             renderContent()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(8) }
         }
         tabExercises = makePillButton("Free Lift Catalog (${ui.exercises.size})", active = false) {
             selectedTab = 1
+            copySourceId = null
             renderContent()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
@@ -177,11 +188,148 @@ class WorkoutLibraryDialog : BaseSwonalDialog() {
         }
     }
 
+    /**
+     * Copies [tpl] to [target] (a duplicate for its own lifter), then refreshes the list and sync. The
+     * steps are copied as they are (`LocalWorkoutEngine.copyTemplate`); the active lifter and the
+     * current workout don't change.
+     */
+    private fun copyRoutine(tpl: WorkoutTemplate, target: RoutineCopy.Target) {
+        if (copyInFlight || repo.uiStateFlow.value.authRequired) return
+        copyInFlight = true
+        // Read now: once the write suspends, the dialog may be closed, and `repo` (requireActivity())
+        // would throw then.
+        val r = repo
+        renderContent()
+        viewLifecycleOwner.lifecycleScope.launch {
+            val msg = try {
+                // Not cancelled by closing the dialog: the write commits either way, and the list and
+                // sync have to follow it.
+                withContext(NonCancellable) {
+                    val copy = r.localEngine.copyTemplate(tpl.id, target.userId)
+                    if (copy != null) {
+                        try {
+                            r.refreshAppState()
+                            r.notifyDirtySync()
+                            r.emitLocalBroadcast("templates_updated")
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            // Defensive (refreshAppState handles its own errors today): the copy is
+                            // committed, so it is still reported as copied.
+                        }
+                    }
+                    when {
+                        copy == null -> "Could not copy \"${tpl.name}\": the routine or lifter no longer exists."
+                        target.duplicate -> "Duplicated \"${tpl.name}\" for ${target.name} as \"${copy.name}\"."
+                        // The copy's name differs (shortened past the sync limit, or renamed meanwhile).
+                        copy.name != tpl.name -> "Copied \"${tpl.name}\" to ${target.name} as \"${copy.name}\"."
+                        else -> "Copied \"${tpl.name}\" to ${target.name}."
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: UnknownExerciseException) {
+                // Its message lists exercise ids, which mean nothing on the kiosk screen.
+                "Could not copy \"${tpl.name}\": some of its exercises are missing or deleted. Edit the routine first."
+            } catch (e: IllegalArgumentException) {
+                "Could not copy \"${tpl.name}\": it has no steps."
+            } catch (e: Exception) {
+                "Could not copy \"${tpl.name}\"."
+            } finally {
+                copyInFlight = false
+            }
+            if (!isAdded) return@launch
+            // Closes this routine's panel; one opened for another routine meanwhile stays open.
+            if (copySourceId == tpl.id) copySourceId = null
+            Toast.makeText(requireContext(), msg, Toast.LENGTH_LONG).show()
+            renderContent()
+        }
+    }
+
+    /**
+     * The lifter picker for copying [tpl], inline in the Routines tab (no new modal): other lifters
+     * first, then a duplicate for its own lifter, with the weight warning and Cancel.
+     */
+    private fun renderCopyPanel(tpl: WorkoutTemplate) {
+        val ui = repo.uiStateFlow.value
+        val p = palette
+        val owner = ui.users.firstOrNull { it.id == tpl.userId }
+
+        contentContainer.addView(TextView(requireContext()).apply {
+            text = "Copy \"${tpl.name}\""
+            textSize = 16f
+            typeface = SwonalFonts.interExtraBold(requireContext())
+            setTextColor(p.textPrimary)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        contentContainer.addView(TextView(requireContext()).apply {
+            text = if (owner != null) {
+                "Weights are copied from ${owner.name}'s routine — review them before lifting. The schedule and history aren't copied."
+            } else {
+                "Weights are copied as they are — review them before lifting. The schedule and history aren't copied."
+            }
+            textSize = 13f
+            setTextColor(p.textMuted)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(6)
+                bottomMargin = dp(12)
+            }
+        })
+
+        val targets = RoutineCopy.targets(ui.users, tpl.userId)
+        if (targets.isEmpty()) {
+            contentContainer.addView(TextView(requireContext()).apply {
+                text = "No lifters to copy to."
+                textSize = 13f
+                setTextColor(p.textMuted)
+                setPadding(0, dp(4), 0, dp(12))
+            })
+        }
+        targets.forEach { target ->
+            val label = if (target.duplicate) "Duplicate for ${target.name}" else "Copy to ${target.name}"
+            contentContainer.addView(makePillButton(label) {
+                copyRoutine(tpl, target)
+            }.apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                contentDescription = "$label \"${tpl.name}\""
+                isEnabled = !copyInFlight
+                alpha = if (copyInFlight) 0.45f else 1f
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)).apply {
+                    bottomMargin = dp(8)
+                }
+            })
+        }
+
+        contentContainer.addView(makePillButton("Cancel") {
+            copySourceId = null
+            renderContent()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply {
+                topMargin = dp(4)
+            }
+        })
+    }
+
     private fun renderRoutinesTab() {
         val ui = repo.uiStateFlow.value
         val activeUserId = ui.activeUser?.id
         val d = resources.displayMetrics.density
         val p = palette
+
+        // The copy panel replaces the list while it's open; a routine deleted meanwhile closes it.
+        copySourceId?.let { id ->
+            val source = ui.templates.firstOrNull { it.id == id }
+            if (source != null) {
+                renderCopyPanel(source)
+                return
+            }
+            copySourceId = null
+        }
 
         val topControls = LinearLayout(requireContext()).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -362,16 +510,36 @@ class WorkoutLibraryDialog : BaseSwonalDialog() {
             })
             addView(meta)
 
-            addView(TextView(requireContext()).apply {
-                text = tpl.name
-                textSize = 15f
-                typeface = SwonalFonts.interExtraBold(requireContext())
-                setTextColor(p.textPrimary)
+            val nameRow = LinearLayout(requireContext()).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { topMargin = dp(8) }
+            }
+            nameRow.addView(TextView(requireContext()).apply {
+                text = tpl.name
+                textSize = 15f
+                typeface = SwonalFonts.interExtraBold(requireContext())
+                setTextColor(p.textPrimary)
+                maxLines = 3
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
+            // In the name row: the action row below has no room for a fourth button.
+            nameRow.addView(makePillButton("Copy") {
+                if (repo.uiStateFlow.value.authRequired) return@makePillButton
+                copySourceId = tpl.id
+                renderContent()
+            }.apply {
+                textSize = 12f
+                contentDescription = "Copy ${tpl.name} to a lifter"
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply {
+                    marginStart = dp(8)
+                }
+            })
+            addView(nameRow)
 
             if (!tpl.description.isNullOrBlank()) {
                 addView(TextView(requireContext()).apply {

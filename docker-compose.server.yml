@@ -32,6 +32,7 @@ services:
       # Core server & persistent storage paths (all stored inside the /data volume)
       - NODE_ENV=production
       - PORT=3000
+      - SWONAL_SERVER_MODE=${SWONAL_SERVER_MODE:-sync-hub}
       - DATABASE_URL=file:/data/swonal.db
       - SWONAL_BACKUP_DIR=/data/backups
       - MEDIA_DIR=/data/media

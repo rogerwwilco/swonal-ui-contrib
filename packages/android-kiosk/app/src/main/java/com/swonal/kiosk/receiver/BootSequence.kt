@@ -23,6 +23,7 @@ class BootSequence(private val host: Host) {
     interface Host {
         val takeOverMotor: Boolean
         val keepWifiAdb: Boolean
+        val stockTonalDisabled: Boolean get() = false
 
         /** Opens (or brings to the front) the kiosk's MainActivity. Must not throw. */
         fun launchKiosk()
@@ -51,6 +52,7 @@ class BootSequence(private val host: Host) {
         host.clearBootMotorOutcome()
         val takeOverMotor = host.takeOverMotor
         val keepWifiAdb = host.keepWifiAdb
+        val stockTonalDisabled = host.stockTonalDisabled
 
         // Release any leftover LockTaskMode from TonalLauncher, then launch again in case Tonal's
         // lock-task mode blocked the first launch. Wait first: Tonal's launcher opens Android's
@@ -74,9 +76,9 @@ class BootSequence(private val host: Host) {
             host.info("Swonal daemon probe: $daemon (${probe.stdout})")
         }
 
-        val plan = BootPlanner.plan(daemon, takeOverMotor, keepWifiAdb)
+        val plan = BootPlanner.plan(daemon, takeOverMotor, keepWifiAdb, stockTonalDisabled)
         host.info(
-            "Boot plan: takeOverMotor=$takeOverMotor keepWifiAdb=$keepWifiAdb daemon=$daemon " +
+            "Boot plan: takeOverMotor=$takeOverMotor keepWifiAdb=$keepWifiAdb stockTonalDisabled=$stockTonalDisabled daemon=$daemon " +
                 "-> motor ${plan.motorOutcome}"
         )
         for (command in plan.afterKioskExit) {
